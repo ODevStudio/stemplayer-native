@@ -109,6 +109,9 @@ impl PresentationModel {
                     ""
                 }
             ),
+            WaveformState::Partial => {
+                format!("Partial waveform: {}%", details.waveform_progress_percent)
+            }
             WaveformState::Ready => "Waveform ready".to_owned(),
         };
         let source_diagnostics = details.network_diagnostics.as_ref().map_or_else(

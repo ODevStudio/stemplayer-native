@@ -2,7 +2,7 @@ use super::*;
 use stemplayer_domain::{BoundedText, GainDb, StemRole};
 use stemplayer_engine::{ExternalSource, SourceBlock};
 
-struct SyntheticSource;
+struct SyntheticSource(u64);
 
 impl ExternalSource for SyntheticSource {
     fn decode_block(
@@ -12,6 +12,9 @@ impl ExternalSource for SyntheticSource {
         frames: u32,
         _cancelled: &AtomicBool,
     ) -> Result<SourceBlock, PlayerError> {
+        if start_frame + u64::from(frames) > self.0 {
+            return Err(PlayerError::new(ErrorCode::DecodeFailed, "Unexpected end"));
+        }
         SourceBlock::new(
             generation,
             start_frame,
@@ -55,7 +58,7 @@ pub(super) fn engine(cancelled: Arc<AtomicBool>) -> PlaybackEngine {
         96_000,
         false,
         GenerationId::INITIAL,
-        Arc::new(SyntheticSource),
+        Arc::new(SyntheticSource(96_000)),
     )
     .unwrap();
     PlaybackEngine::with_cancellation(session, cancelled).unwrap()
@@ -323,6 +326,101 @@ fn analysis_survives_seek_stop_and_uses_the_current_generation() {
     );
 }
 
+struct SlowAnalysisSource {
+    analysis_token: Arc<AtomicBool>,
+    started: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl ExternalSource for SlowAnalysisSource {
+    fn decode_block(
+        &self,
+        generation: GenerationId,
+        start_frame: u64,
+        frames: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<SourceBlock, PlayerError> {
+        if start_frame == 0 && std::ptr::eq(cancelled, self.analysis_token.as_ref()) {
+            self.started.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+        }
+        SyntheticSource(240_000).decode_block(generation, start_frame, frames, cancelled)
+    }
+}
+
+#[test]
+fn a_blocked_waveform_read_does_not_block_rendering_or_queue_more_analysis() {
+    let (controller, _) = harness();
+    let mut state = WorkerState::new(None, false);
+    let (started, waiting) = sync_channel(1);
+    let (release, blocked) = sync_channel(1);
+    let session = PlaybackSession::new_external(
+        "Slow waveform",
+        48_000,
+        240_000,
+        false,
+        GenerationId::INITIAL,
+        Arc::new(SlowAnalysisSource {
+            analysis_token: Arc::clone(&state.source_cancelled),
+            started,
+            release: Mutex::new(blocked),
+        }),
+    )
+    .unwrap();
+    let low = session.buffer_config().low_frames;
+    let metadata = session.metadata().clone();
+    let mut engine =
+        PlaybackEngine::with_cancellation(session, Arc::clone(&state.source_cancelled)).unwrap();
+    state.analysis = Some(
+        AnalysisWork::new(
+            &engine,
+            CacheStatus::Disabled,
+            engine.generation(),
+            SourceFingerprint::from_bytes([6; 32]),
+            &metadata,
+            low,
+            Arc::clone(&state.source_cancelled),
+        )
+        .unwrap(),
+    );
+    engine.play().unwrap();
+    state.engine = Some(engine);
+    service_priming(&mut state);
+    state.analyze(&controller.shared).unwrap();
+    assert!(!state.analysis.as_ref().unwrap().pending());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.engine_mut().unwrap().ring_metrics().buffered_frames < low {
+        assert!(Instant::now() < deadline);
+        state.pump().unwrap();
+        thread::yield_now();
+    }
+    state.analyze(&controller.shared).unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut audio = [StereoFrame::default(); RENDER_FRAMES];
+    for _ in 0..4 {
+        state.analyze(&controller.shared).unwrap();
+        assert!(state.analysis.as_ref().unwrap().pending());
+        assert_eq!(
+            state.engine_mut().unwrap().render(&mut audio).unwrap(),
+            RENDER_FRAMES
+        );
+        assert_ne!(audio[0].left, 0.0);
+    }
+    let snapshot = state.engine_mut().unwrap().snapshot().unwrap();
+    assert_eq!(snapshot.details().underrun_count, 0);
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while controller.latest_waveform().is_none() {
+        assert!(Instant::now() < deadline);
+        state.analyze(&controller.shared).unwrap();
+        thread::yield_now();
+    }
+}
+
 fn temporary_cache() -> (Arc<WaveformCache>, PathBuf) {
     static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
     let root = std::env::temp_dir().join(format!(
@@ -333,6 +431,78 @@ fn temporary_cache() -> (Arc<WaveformCache>, PathBuf) {
     let cache =
         WaveformCache::new(root.clone(), stemplayer_waveform::CacheConfig::default()).unwrap();
     (Arc::new(cache), root)
+}
+
+#[test]
+fn failed_analysis_tail_keeps_all_valid_peaks_across_seeks_without_caching() {
+    let (controller, _) = harness();
+    let (cache, root) = temporary_cache();
+    let mut state = WorkerState::new(Some(cache), true);
+    let frames = 33 * u64::from(stemplayer_decode::MAX_DECODE_FRAMES);
+    let session = PlaybackSession::new_external(
+        "Synthetic tail",
+        48_000,
+        frames,
+        false,
+        GenerationId::INITIAL,
+        Arc::new(SyntheticSource(frames)),
+    )
+    .unwrap();
+    let mut metadata = session.metadata().clone();
+    // Only the independent analysis pass requests a frame beyond the audio.
+    metadata.end_frame_exclusive = SourceFrame::new(frames as i64 + 1);
+    let engine = PlaybackEngine::new(session).unwrap();
+    state.analysis = Some(
+        AnalysisWork::new(
+            &engine,
+            CacheStatus::Miss,
+            engine.generation(),
+            SourceFingerprint::from_bytes([7; 32]),
+            &metadata,
+            1,
+            Arc::clone(&state.source_cancelled),
+        )
+        .unwrap(),
+    );
+    state.engine = Some(engine);
+    state.analyze(&controller.shared).unwrap();
+    assert!(controller.latest_waveform().is_some());
+    for _ in 0..33 {
+        if state.analysis.is_none() {
+            break;
+        }
+        state.analyze(&controller.shared).unwrap();
+    }
+    assert!(state.analysis.is_none());
+    let waveform = controller.latest_waveform().expect("retain decoded peaks");
+    assert_eq!(waveform.analyzed_end_frame.get(), frames as i64);
+    assert!(waveform.levels[0].roles[0][0].maximum > 0.0);
+    assert!(!state.cache_write_pending());
+    for frame in [48_000, 12_000, 72_000] {
+        state
+            .seek(SourceFrame::new(frame), &controller.shared)
+            .unwrap();
+        service_priming(&mut state);
+        state.publish(&controller.shared).unwrap();
+        let snapshot = controller.latest_snapshot();
+        assert_eq!(snapshot.transport_state(), TransportState::Paused);
+        assert_eq!(snapshot.position().unwrap().absolute_frame().get(), frame);
+        assert_eq!(snapshot.details().waveform, WaveformState::Partial);
+        assert_eq!(snapshot.details().waveform_progress_percent, 99);
+        assert_eq!(
+            snapshot.details().error.as_ref().unwrap().severity,
+            Severity::Warning
+        );
+        let retained = controller.latest_waveform().unwrap();
+        assert_eq!(retained.generation, snapshot.generation());
+        assert!(Arc::ptr_eq(&retained.levels, &waveform.levels));
+    }
+    state
+        .handle_player(PlayerCommand::Unload, &controller.shared)
+        .unwrap();
+    assert!(controller.latest_waveform().is_none());
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

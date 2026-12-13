@@ -1,5 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use stemplayer_domain::{
     ErrorCode, GenerationId, PlayerError, SourceFrame, SourceKind, SourceMetadata,
@@ -12,13 +14,72 @@ use stemplayer_waveform::{
 
 const ANALYSIS_SLICE: Duration = Duration::from_millis(10);
 
+type Update = Result<Option<(WaveformSnapshot, bool)>, PlayerError>;
+type Completed = (Box<AnalysisTask>, Update);
+type Request = (Box<AnalysisTask>, SyncSender<Completed>);
+
+#[derive(Default)]
+pub(super) struct AnalysisWorker {
+    sender: Option<SyncSender<Request>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AnalysisWorker {
+    fn sender(&mut self) -> Result<&SyncSender<Request>, PlayerError> {
+        if self.sender.is_none() {
+            let (sender, jobs) = sync_channel::<Request>(1);
+            self.thread = Some(
+                thread::Builder::new()
+                    .name("stemplayer-waveform".to_owned())
+                    .spawn(move || {
+                        while let Ok((mut task, reply)) = jobs.recv() {
+                            let update = task.step();
+                            let _ = reply.send((task, update));
+                        }
+                    })
+                    .map_err(|error| worker_unavailable().with_source(error))?,
+            );
+            self.sender = Some(sender);
+        }
+        Ok(self.sender.as_ref().unwrap())
+    }
+
+    fn running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl Drop for AnalysisWorker {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker_unavailable() -> PlayerError {
+    PlayerError::new(ErrorCode::Internal, "Waveform worker is unavailable")
+}
+
 pub(super) struct AnalysisWork {
+    cache_status: CacheStatus,
+    priority: AnalysisPriority,
+    generation: u64,
+    // Each open gets a private reply channel, even when reusing the worker.
+    reply: SyncSender<Completed>,
+    results: Receiver<Completed>,
+    task: Option<Box<AnalysisTask>>,
+}
+
+struct AnalysisTask {
     decoder: AnalysisDecoder,
     cache_status: CacheStatus,
     analyzer: Option<PeakAnalyzer>,
-    priority: AnalysisPriority,
+    block_limit: u8,
     cancelled: Arc<AtomicBool>,
-    generation: u64,
     next_frame: u64,
     end_frame: u64,
     snapshot_interval: u64,
@@ -58,40 +119,96 @@ impl AnalysisWork {
             analyzer.enable_frequency_bands()?;
         }
         let snapshot_interval = (end_frame - next_frame).div_ceil(100).max(1);
+        let priority = AnalysisPriority::new(generation.get(), low_watermark_frames);
+        let (reply, results) = sync_channel(1);
         Ok(Self {
-            decoder: engine.analysis_decoder(Arc::clone(&cancelled)),
             cache_status,
-            analyzer: Some(analyzer),
-            priority: AnalysisPriority::new(generation.get(), low_watermark_frames),
-            cancelled,
+            priority,
             generation: generation.get(),
-            next_frame,
-            end_frame,
-            snapshot_interval,
-            next_snapshot_frame: next_frame.saturating_add(snapshot_interval),
+            reply,
+            results,
+            task: Some(Box::new(AnalysisTask {
+                decoder: engine.analysis_decoder(Arc::clone(&cancelled)),
+                cache_status,
+                analyzer: Some(analyzer),
+                block_limit: priority.pending_block_limit(),
+                cancelled,
+                next_frame,
+                end_frame,
+                snapshot_interval,
+                next_snapshot_frame: next_frame.saturating_add(snapshot_interval),
+            })),
         })
     }
 
-    pub(super) fn diagnostics(&self, engine: &PlaybackEngine) -> (CacheStatus, bool) {
+    fn pressure(&self, engine: &PlaybackEngine) -> (bool, bool) {
         let (active, buffered, _) = engine.playback_pressure();
-        let throttled = self.priority.decision(self.generation, active, buffered)
-            == AnalysisDecision::PauseForPlayback;
-        (self.cache_status, throttled)
+        let throttled = buffered < engine.remaining_source_frames()
+            && self.priority.decision(self.generation, active, buffered)
+                == AnalysisDecision::PauseForPlayback;
+        (active, throttled)
     }
 
-    pub(super) fn step(
-        &mut self,
-        engine: &PlaybackEngine,
-    ) -> Result<Option<(WaveformSnapshot, bool)>, PlayerError> {
+    pub(super) fn diagnostics(&self, engine: &PlaybackEngine) -> (CacheStatus, bool) {
+        (self.cache_status, self.pressure(engine).1)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.task.is_none()
+    }
+
+    pub(super) fn partial(&self) -> Option<WaveformSnapshot> {
+        let snapshot = self
+            .task
+            .as_ref()?
+            .analyzer
+            .as_ref()?
+            .snapshot(self.cache_status);
+        (snapshot.analyzed_end_frame > snapshot.start_frame).then_some(snapshot)
+    }
+
+    pub(super) fn step(&mut self, engine: &PlaybackEngine, worker: &mut AnalysisWorker) -> Update {
+        let mut update = None;
+        if self.pending() {
+            let (task, result) = match self.results.try_recv() {
+                Ok(completed) => completed,
+                Err(TryRecvError::Empty) if worker.running() => return Ok(None),
+                Err(_) => return Err(worker_unavailable()),
+            };
+            self.task = Some(task);
+            update = result?;
+            if matches!(update, Some((_, true))) {
+                return Ok(update);
+            }
+        }
+        let (active, throttled) = self.pressure(engine);
+        if throttled || (!active && update.is_some()) {
+            return Ok(update);
+        }
+        if !active {
+            return self.task.as_mut().unwrap().step();
+        }
+        // Even a single file read can exceed the output refill deadline.
+        let sender = worker.sender()?;
+        match sender.try_send((self.task.take().unwrap(), self.reply.clone())) {
+            Ok(()) => {}
+            Err(TrySendError::Full((task, _))) => self.task = Some(task),
+            Err(TrySendError::Disconnected((task, _))) => {
+                self.task = Some(task);
+                return Err(worker_unavailable());
+            }
+        }
+        Ok(update)
+    }
+}
+
+impl AnalysisTask {
+    fn step(&mut self) -> Update {
         let mut snapshot_due = false;
         let started = Instant::now();
-        for block in 0..self.priority.pending_block_limit() {
+        for block in 0..self.block_limit {
             self.check_cancellation()?;
             if block > 0 && started.elapsed() >= ANALYSIS_SLICE {
-                break;
-            }
-            let (active, buffered, _) = engine.playback_pressure();
-            if self.priority.decision(self.generation, active, buffered) != AnalysisDecision::Run {
                 break;
             }
             let frames = (self.end_frame - self.next_frame)
@@ -209,7 +326,10 @@ mod tests {
             .unwrap();
 
             assert_eq!(
-                analysis.step(&engine).unwrap_err().code,
+                analysis
+                    .step(&engine, &mut AnalysisWorker::default())
+                    .unwrap_err()
+                    .code,
                 ErrorCode::BundleAborted
             );
             assert_eq!(

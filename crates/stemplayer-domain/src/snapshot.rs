@@ -138,6 +138,7 @@ pub enum WaveformState {
     #[default]
     Unavailable,
     Analyzing,
+    Partial,
     Ready,
 }
 

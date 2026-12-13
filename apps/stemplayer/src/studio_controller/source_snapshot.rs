@@ -17,6 +17,11 @@ impl SourceSnapshot {
         &self.snapshot
     }
 
+    #[cfg(not(feature = "development"))]
+    pub fn source_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub(super) fn matches_admission(
         &self,
         epoch: u64,

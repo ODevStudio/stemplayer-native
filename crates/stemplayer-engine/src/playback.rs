@@ -181,6 +181,8 @@ impl PlaybackEngine {
         ) {
             return Ok(());
         }
+        // Include the completed block before deciding whether to queue its successor.
+        self.producer.poll(&mut self.ring)?;
         let config = self.session.buffer_config();
         let buffered = self.ring.buffered_frames();
         let target = if self.transport.state() == TransportState::Priming {
@@ -192,8 +194,7 @@ impl PlaybackEngine {
         } else {
             buffered
         };
-        self.producer
-            .fill_to(&self.session, &mut self.ring, target)?;
+        self.producer.request(&self.session, &self.ring, target)?;
         if self.transport.state() == TransportState::Priming
             && (self.ring.buffered_frames() >= target
                 || self.ring.write_frame() == end_frame(&self.session))

@@ -1,8 +1,40 @@
 use crate::playlist::Playlist;
 use stemplayer_domain::{
-    BoundedText, ErrorCode, GenerationId, PlayerError, PlayerSnapshot, SourceLocator,
-    TransportState,
+    BoundedText, ErrorCode, GenerationId, PlayerError, PlayerSnapshot, Severity, SourceLocator,
+    TransportState, WaveformState,
 };
+
+#[derive(Default)]
+pub(super) struct Notices {
+    waveform: Option<(u64, ErrorCode)>,
+    transport: Option<(GenerationId, ErrorCode, Severity)>,
+}
+
+impl Notices {
+    pub(super) fn next(&mut self, epoch: u64, snapshot: &PlayerSnapshot) -> Option<String> {
+        let error = snapshot.details().error.as_ref()?;
+        let notice = super::source_notice(snapshot)?;
+        // A seek changes the transport generation, not the file being analyzed.
+        if error.severity == Severity::Warning
+            && error.code != ErrorCode::PlaybackNotReady
+            && snapshot.transport_state() != TransportState::Error
+        {
+            let key = (epoch, error.code);
+            if self.waveform.replace(key) == Some(key) {
+                return None;
+            }
+            if snapshot.details().waveform == WaveformState::Partial {
+                return Some("Waveform incomplete".to_owned());
+            }
+        } else {
+            let key = (snapshot.generation(), error.code, error.severity);
+            if self.transport.replace(key) == Some(key) {
+                return None;
+            }
+        }
+        Some(notice)
+    }
+}
 
 pub(super) fn is_new_end(
     previous: Option<(GenerationId, TransportState)>,
@@ -56,6 +88,50 @@ pub(super) fn admit_playlist_recovery(
 mod tests {
     use super::*;
     use crate::playlist::PlaylistItem;
+
+    #[test]
+    fn a_waveform_warning_is_shown_once_per_open_and_never_masks_playback_failure() {
+        let mut notices = Notices::default();
+        let first = GenerationId::INITIAL;
+        let seek = first.next().unwrap();
+        let warning = |generation, code| {
+            let mut error = PlayerError::new(code, "Synthetic warning");
+            error.severity = Severity::Warning;
+            let snapshot =
+                PlayerSnapshot::new(TransportState::Playing, generation, None, None, vec![])
+                    .unwrap();
+            let mut details = snapshot.details().clone();
+            details.error = Some(error);
+            details.waveform = WaveformState::Partial;
+            snapshot.with_details(details)
+        };
+        let code = ErrorCode::DecodeFailed;
+        assert_eq!(
+            notices.next(1, &warning(first, code)).as_deref(),
+            Some("Waveform incomplete")
+        );
+        assert!(notices.next(1, &warning(seek, code)).is_none());
+        assert!(
+            notices
+                .next(1, &warning(seek, ErrorCode::PlaybackNotReady))
+                .is_some()
+        );
+        assert!(notices.next(1, &warning(seek, code)).is_none());
+        let failure = super::super::playlist_error_snapshot(
+            PlayerSnapshot::new(TransportState::Error, seek, None, None, vec![]).unwrap(),
+            PlayerError::new(code, "Audio decode failed"),
+        );
+        assert_eq!(
+            notices.next(1, &failure).as_deref(),
+            Some("Track unavailable: Audio decode failed")
+        );
+        assert!(notices.next(1, &failure).is_none());
+        assert!(
+            notices
+                .next(2, &warning(seek.next().unwrap(), code))
+                .is_some()
+        );
+    }
 
     fn playlist() -> Playlist {
         let mut playlist = Playlist::default();

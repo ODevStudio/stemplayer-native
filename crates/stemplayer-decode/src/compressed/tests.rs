@@ -59,6 +59,15 @@ fn mp3_decode_concealment_is_bounded_to_two_seconds() {
 }
 
 #[test]
+fn ordinary_opus_is_not_misreported_as_an_invalid_stem_track() {
+    let mut opus = AudioCodecParameters::new();
+    opus.codec = symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+    let error = validate_parameters(1, None, &opus, true).unwrap_err();
+    assert_eq!(error.code, ErrorCode::CodecUnsupported);
+    assert!(error.summary.as_str().contains("Opus"));
+}
+
+#[test]
 fn codec_profile_rate_channels_and_bounds_are_enforced() {
     let mut aac = AudioCodecParameters::new();
     aac.codec = CODEC_ID_AAC;

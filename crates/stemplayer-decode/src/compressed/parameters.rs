@@ -1,4 +1,5 @@
 use super::*;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 
 pub(super) fn validate_parameters(
     track_id: u32,
@@ -41,10 +42,14 @@ pub(super) fn validate_parameters(
     {
         CompressedCodec::Pcm
     } else {
-        return Err(PlayerError::new(
-            ErrorCode::CodecUnsupported,
-            "Compressed track must use AAC-LC or ALAC",
-        ));
+        let summary = if !ordinary {
+            "Compressed track must use AAC-LC or ALAC"
+        } else if parameters.codec == CODEC_ID_OPUS {
+            "Opus audio is not supported. Choose Ogg Vorbis instead"
+        } else {
+            "This audio codec is not supported"
+        };
+        return Err(PlayerError::new(ErrorCode::CodecUnsupported, summary));
     };
     let sample_rate = parameters
         .sample_rate

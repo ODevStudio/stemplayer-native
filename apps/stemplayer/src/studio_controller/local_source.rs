@@ -68,3 +68,62 @@ fn role_suffixed_wav(path: &std::path::Path) -> bool {
                 .any(|candidate| role.eq_ignore_ascii_case(candidate))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio_controller::lifecycle_tests::harness;
+
+    fn render(engine: &mut PlaybackEngine, output: &mut [StereoFrame]) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rendered = engine.render(output).unwrap();
+            if rendered > 0 {
+                return rendered;
+            }
+            assert!(Instant::now() < deadline, "Vorbis decoder stalled");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn ogg_vorbis_waveform_playback_and_seeks_agree_through_the_last_frame() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/stemplayer-decode/tests/fixtures/stereo.ogg");
+        let (controller, _) = harness();
+        let mut state = WorkerState::new(None, false);
+        state
+            .open(path.to_str().unwrap(), &controller.shared)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.analysis.is_some() {
+            assert!(Instant::now() < deadline);
+            state.analyze(&controller.shared).unwrap();
+        }
+        let snapshot = controller.latest_snapshot();
+        assert_eq!(snapshot.details().waveform, WaveformState::Ready);
+        assert!(snapshot.details().error.is_none());
+        let end = snapshot.source().unwrap().end_frame_exclusive;
+        assert_eq!(
+            controller.latest_waveform().unwrap().analyzed_end_frame,
+            end
+        );
+
+        let engine = state.engine_mut().unwrap();
+        engine.play().unwrap();
+        let mut decoded = Vec::new();
+        let mut block = [StereoFrame::default(); RENDER_FRAMES];
+        while !engine.source_exhausted() {
+            let count = render(engine, &mut block);
+            decoded.extend_from_slice(&block[..count]);
+        }
+        assert_eq!(decoded.len() as i64, end.get());
+        assert!(decoded.iter().any(|frame| frame.left != 0.0));
+        for start in [decoded.len() / 2, 256, decoded.len() - 128] {
+            engine.seek(SourceFrame::new(start as i64)).unwrap();
+            assert_eq!(render(engine, &mut block[..128]), 128);
+            assert_eq!(&block[..128], &decoded[start..start + 128]);
+        }
+        assert!(engine.finish_if_output_drained(0).unwrap());
+    }
+}
