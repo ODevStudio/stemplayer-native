@@ -46,8 +46,8 @@ fastrand = "=2.5.0"
 rtrb = "=0.3.5"
 rfd = { version = "=0.15.4", default-features = false }
 rubato = "=4.0.0"
-serde = { version = "=1.0.229", features = ["derive", "rc"] }
-serde_json = "=1.0.151"
+serde = { version = "=1.0.230", features = ["derive", "rc"] }
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 slint = { version = "=1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "unstable-winit-030"] }
 slint-build = "=1.17.1"
@@ -65,7 +65,7 @@ symphonia = { version = "=0.6.0", default-features = false, features = ["aac", "
 stemplayer-waveform = { path = "crates/stemplayer-waveform" }
 unicode-normalization = "=0.1.25"
 ureq = { version = "=3.3.0", default-features = false, features = ["rustls"] }
-url = "=2.5.8"
+url = "=2.5.9"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
