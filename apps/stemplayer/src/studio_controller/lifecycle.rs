@@ -113,10 +113,11 @@ pub(super) fn worker_loop(
                 TransportState::Priming | TransportState::Playing
             )
         });
+        let analyzing = state.analysis.as_ref().is_some_and(AnalysisWork::pending);
         let timeout = worker_timeout(
             playing,
-            state.analysis.is_some(),
-            state.cache_write_pending() || state.preloader.pending(),
+            state.analysis.is_some() && !analyzing,
+            analyzing || state.cache_write_pending() || state.preloader.pending(),
         );
         let timeout = if playing {
             timeout.min(state.active_tick)

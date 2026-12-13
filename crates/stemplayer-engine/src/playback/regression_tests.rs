@@ -101,6 +101,29 @@ fn refill_until(engine: &mut PlaybackEngine, ready: impl Fn(&PlaybackEngine) -> 
 }
 
 #[test]
+fn accepting_a_full_block_immediately_requests_the_next_one_below_target() {
+    let control = Control::new(false);
+    let mut engine = PlaybackEngine::new(control.session(48_000, 480_000)).unwrap();
+    engine.play().unwrap();
+    control.started.recv_timeout(TIMEOUT).unwrap();
+    control.release.send(()).unwrap();
+    refill_until(&mut engine, |engine| {
+        engine.state() == TransportState::Playing
+    });
+    let primed = engine.ring.buffered_frames();
+    refill_until(&mut engine, |engine| engine.ring.buffered_frames() > primed);
+    let metrics = engine.decode_metrics();
+    assert_eq!(metrics.pending_blocks, 1);
+    assert_eq!(metrics.maximum_pending_blocks, 1);
+    let target = engine.session.buffer_config().target_frames;
+    refill_until(&mut engine, |engine| {
+        engine.ring.buffered_frames() >= target
+    });
+    assert_eq!(engine.decode_metrics().pending_blocks, 0);
+    assert_eq!(engine.ring.metrics().overflows, 0);
+}
+
+#[test]
 fn repeated_seeks_preserve_ready_and_paused_playback_intent() {
     for rate in [44_100, 48_000] {
         for paused in [false, true] {

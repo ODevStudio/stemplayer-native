@@ -8,7 +8,7 @@ mod output;
 mod preloader;
 mod source_snapshot;
 
-use analysis::AnalysisWork;
+use analysis::{AnalysisWork, AnalysisWorker};
 use cache_writer::CacheWriter;
 use lifecycle::worker_loop;
 #[cfg(test)]
@@ -204,6 +204,7 @@ struct WorkerState {
     source_cancelled: Arc<AtomicBool>,
     engine: Option<PlaybackEngine>,
     analysis: Option<AnalysisWork>,
+    analysis_worker: AnalysisWorker,
     waveform_error: Option<PlayerError>,
     output_error: Option<PlayerError>,
     preloader: SourcePreloader,
@@ -240,6 +241,7 @@ impl WorkerState {
             source_cancelled: Arc::new(AtomicBool::new(false)),
             engine: None,
             analysis: None,
+            analysis_worker: AnalysisWorker::default(),
             waveform_error: None,
             output_error: None,
             preloader: SourcePreloader::default(),
@@ -548,7 +550,7 @@ impl WorkerState {
                 self.generation,
                 fingerprint,
                 &metadata,
-                config.start_frames,
+                config.low_frames,
                 Arc::clone(&self.source_cancelled),
             ) {
                 Ok(analysis) => Some(analysis),
@@ -588,7 +590,7 @@ impl WorkerState {
             return Ok(());
         }
         let update = match (self.analysis.as_mut(), self.engine.as_ref()) {
-            (Some(analysis), Some(engine)) => analysis.step(engine),
+            (Some(analysis), Some(engine)) => analysis.step(engine, &mut self.analysis_worker),
             _ => return Ok(()),
         };
         let _admission = shared
@@ -601,12 +603,14 @@ impl WorkerState {
         let update = match update {
             Ok(update) => update,
             Err(error) => {
-                self.analysis = None;
+                let partial = self.analysis.take().and_then(|analysis| analysis.partial());
                 self.waveform_error = Some(waveform_warning(error));
-                *shared
-                    .waveform
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                if let Some(partial) = partial {
+                    *shared
+                        .waveform
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(partial);
+                }
                 drop(_admission);
                 return self.publish(shared);
             }
@@ -677,28 +681,24 @@ impl WorkerState {
         if let Some(waveform) = waveform.as_mut() {
             waveform.generation = snapshot.generation();
         }
-        details.waveform = waveform.as_ref().map_or_else(
-            || {
-                if self.analysis.is_some() {
-                    WaveformState::Analyzing
-                } else {
-                    WaveformState::Unavailable
-                }
-            },
-            |waveform| {
-                if waveform.progress == 1.0 {
-                    WaveformState::Ready
-                } else {
-                    WaveformState::Analyzing
-                }
-            },
-        );
+        details.waveform = match waveform.as_ref() {
+            _ if self.analysis.is_some() => WaveformState::Analyzing,
+            None => WaveformState::Unavailable,
+            Some(wave) if wave.analyzed_end_frame < wave.end_frame_exclusive => {
+                WaveformState::Partial
+            }
+            Some(_) => WaveformState::Ready,
+        };
         let analysis_diagnostics = self
             .analysis
             .as_ref()
             .map(|analysis| analysis.diagnostics(engine));
         if let Some(waveform) = waveform.as_ref() {
-            details.waveform_progress_percent = (waveform.progress * 100.0).round() as u8;
+            details.waveform_progress_percent = if details.waveform == WaveformState::Ready {
+                100
+            } else {
+                ((waveform.progress * 100.0).round() as u8).min(99)
+            };
             details.waveform_cache = waveform_cache_state(waveform.cache_status);
         } else if let Some((cache_status, _)) = analysis_diagnostics {
             details.waveform_cache = waveform_cache_state(cache_status);

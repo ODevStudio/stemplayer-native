@@ -83,7 +83,8 @@ pub(crate) fn wire(
     app.set_playlist_items(playlist_model(&[]));
     app.set_playlist_index(-1);
     present(app, &controller.latest_snapshot());
-    present_waveform(app, controller.latest_waveform().as_ref());
+    let mut presented_waveform = controller.latest_waveform();
+    present_waveform(app, presented_waveform.as_ref());
     let weak = app.as_weak();
     let current_device_ids = Arc::clone(&device_ids);
     let selected_device = settings.selected_device.clone();
@@ -704,10 +705,8 @@ pub(crate) fn wire(
     let current_playlist = Arc::clone(&playlist);
     let current_settings = settings_store.clone();
     std::thread::spawn(move || {
-        let mut presented_waveform =
-            waveform_revision(waveform_controller.latest_waveform().as_ref());
         let mut previous_state = None;
-        let mut reported_notice = None;
+        let mut notices = recovery::Notices::default();
         loop {
             let evidence = receive_snapshot(&subscription, Duration::from_secs(60));
             let snapshot = evidence.snapshot().clone();
@@ -734,15 +733,7 @@ pub(crate) fn wire(
             if let Some(source) = upcoming_source {
                 let _ = waveform_controller.prepare_source(source, snapshot.generation());
             }
-            let notice_revision = snapshot
-                .details()
-                .error
-                .as_ref()
-                .map(|error| (snapshot.generation(), error.code, error.severity));
-            let notice = source_notice(&snapshot).filter(|_| notice_revision != reported_notice);
-            if notice.is_some() {
-                reported_notice = notice_revision;
-            }
+            let notice = notices.next(evidence.source_epoch(), &snapshot);
             let source_failed =
                 notice.is_some() && snapshot.transport_state() == TransportState::Error;
             let ended = !quit_on_end
@@ -781,9 +772,14 @@ pub(crate) fn wire(
             let presented_playlist = Arc::clone(&current_playlist);
             let playhead = Arc::clone(&authoritative_playhead);
             let waveform = waveform_controller.latest_waveform();
-            let revision = waveform_revision(waveform.as_ref());
-            let waveform_changed = revision != presented_waveform;
-            presented_waveform = revision;
+            let waveform_changed = match (&presented_waveform, &waveform) {
+                (Some(previous), Some(next)) => !Arc::ptr_eq(&previous.levels, &next.levels),
+                (None, None) => false,
+                _ => true,
+            };
+            if waveform_changed {
+                presented_waveform = waveform.clone();
+            }
             if weak
                 .upgrade_in_event_loop(move |app| {
                     playhead
@@ -1002,18 +998,6 @@ fn mix_color(start: [f32; 3], end: [f32; 3], position: f32) -> [f32; 3] {
         start[1] + (end[1] - start[1]) * position,
         start[2] + (end[2] - start[2]) * position,
     ]
-}
-
-fn waveform_revision(
-    waveform: Option<&stemplayer_waveform::WaveformSnapshot>,
-) -> Option<(stemplayer_domain::GenerationId, SourceFrame, u32)> {
-    waveform.map(|snapshot| {
-        (
-            snapshot.generation,
-            snapshot.analyzed_end_frame,
-            snapshot.progress.to_bits(),
-        )
-    })
 }
 
 fn should_prepare_next(snapshot: &PlayerSnapshot) -> bool {

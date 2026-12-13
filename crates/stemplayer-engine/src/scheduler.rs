@@ -367,17 +367,12 @@ impl DecodeProducer {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    pub fn fill_to(
+    pub fn request(
         &mut self,
         session: &PlaybackSession,
-        ring: &mut SynchronizedRing,
+        ring: &SynchronizedRing,
         target_frames: u64,
     ) -> Result<(), PlayerError> {
-        if self.source_cancelled.load(Ordering::Acquire) {
-            self.cancel();
-            return Err(cancelled_decode());
-        }
-        self.poll(ring)?;
         let target = target_frames.min(session.buffer_config().maximum_frames);
         let end = session.metadata().end_frame_exclusive.get() as u64;
         if let Some(generation) = self.pending_generation {
@@ -421,7 +416,11 @@ impl DecodeProducer {
         self.metrics
     }
 
-    fn poll(&mut self, ring: &mut SynchronizedRing) -> Result<(), PlayerError> {
+    pub fn poll(&mut self, ring: &mut SynchronizedRing) -> Result<(), PlayerError> {
+        if self.source_cancelled.load(Ordering::Acquire) {
+            self.cancel();
+            return Err(cancelled_decode());
+        }
         let result = match self.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Ok(()),

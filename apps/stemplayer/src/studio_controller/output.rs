@@ -2,6 +2,20 @@ use super::*;
 
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn refill_tick(source_rate: u32, device_interval: Duration) -> Duration {
+    // At most one decode block is in flight. Leave a second chance to collect it
+    // before playback consumes that many source frames, even when downsampling.
+    let block = Duration::from_secs_f64(
+        f64::from(stemplayer_decode::MAX_DECODE_FRAMES) / f64::from(source_rate),
+    );
+    ACTIVE_TICK.min(device_interval).min(block / 2)
+}
+
+fn output_primed(available_frames: usize, resampler: &PostMixResampler) -> bool {
+    // Wait until no further block fits, except for a short final tail.
+    resampler.finished() || available_frames < resampler.maximum_output_frames()
+}
+
 #[derive(Default)]
 pub(super) struct DrainResume {
     required: bool,
@@ -77,8 +91,10 @@ impl WorkerState {
             let input_chunk = resampler_input_frames(source_rate, output_rate);
             let resampler =
                 PostMixResampler::new(source_rate, output_rate, input_chunk, remaining)?;
-            self.active_tick =
-                ACTIVE_TICK.min(output.refill_interval(resampler.maximum_output_frames())?);
+            self.active_tick = refill_tick(
+                source_rate,
+                output.refill_interval(resampler.maximum_output_frames())?,
+            );
             self.output_clock = Some(AudioClock::new(source_rate, output_rate)?);
             self.output_origin = engine.position();
             self.paused_position = None;
@@ -304,7 +320,7 @@ impl WorkerState {
         };
         if drained && engine.finish_if_output_drained(output.queued_frames())? {
             output.pause()?;
-        } else if recovering || starting {
+        } else if (recovering || starting) && output_primed(output.available_frames(), resampler) {
             output.play()?;
         }
         Ok(())
@@ -433,6 +449,31 @@ pub(super) fn with_output_clipping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starvation_waits_for_refill_but_never_strands_a_short_tail() {
+        let mut resampler = PostMixResampler::new(48_000, 48_000, RENDER_FRAMES, 1).unwrap();
+        assert!(!output_primed(OUTPUT_CAPACITY_FRAMES, &resampler));
+        assert!(!output_primed(RENDER_FRAMES, &resampler));
+        assert!(output_primed(RENDER_FRAMES - 1, &resampler));
+        resampler.process(&[StereoFrame::default()], true).unwrap();
+        assert!(output_primed(OUTPUT_CAPACITY_FRAMES - 1, &resampler));
+    }
+
+    #[test]
+    fn refill_tick_protects_both_sides_of_the_resampler() {
+        let slow_device = Duration::from_millis(64);
+        assert_eq!(refill_tick(48_000, slow_device), ACTIVE_TICK);
+        assert_eq!(
+            refill_tick(48_000, Duration::from_millis(8)),
+            Duration::from_millis(8)
+        );
+        for rate in [96_000, 192_000, 384_000] {
+            let tick = refill_tick(rate, slow_device);
+            let frames = tick.as_nanos() * u128::from(rate) / 1_000_000_000;
+            assert!((2_047..=2_048).contains(&frames));
+        }
+    }
 
     fn presentation(submitted: u64) -> stemplayer_output::PresentationEstimate {
         stemplayer_output::PresentationEstimate {
