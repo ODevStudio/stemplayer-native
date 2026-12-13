@@ -15,6 +15,9 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # Slint maintenance notices only. Removal criteria: docs/agent/ci-workflows.md.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0441",
 ]
 
 [bans]

@@ -34,6 +34,15 @@ On 2026-10-21 the maintainer approved `RUSTSEC-2026-0370` (`zvariant 5.13.1`), `
 
 These three exact IDs are ignored, not their packages or future vulnerabilities. The workspace `cargo deny check` gate remains required. The product integration test `windows_product_excludes_retired_linux_dbus_packages` rejects any of these packages reachable from the default Windows application graph. Review the exceptions at every Slint/rfd update; remove them once all parents migrate off the retired crates. Linux distribution requires a new dependency and qualification review. See the [security refresh evidence](../qualification/windows-preview-security-refresh.md).
 
+### Slint Maintenance Exceptions
+
+On 2026-12-13 the maintainer approved two unmaintained-crate notices. Neither advisory lists a patched version. Slint 1.17.1 and 1.19.1 both require these dependencies:
+
+- `RUSTSEC-2026-0543`: `i-slint-core` uses `chrono` (locked at 0.4.45) at runtime.
+- `RUSTSEC-2026-0441`: `slint-build` and `slint-macros` use `spin_on`, which pulls in `pin-utils` (locked at 0.1.0) at build time.
+
+On Slint or `spin_on` updates, review `cargo tree --locked --workspace --all-features --target all -i chrono -i pin-utils`. Remove each exception when its dependency leaves the graph or the advisory no longer applies. No vulnerability or yanked-version check is waived.
+
 ## Optional GitHub security automation
 
 Enable dependency review, CodeQL, and required security rules only when they are available for this private repository and account. Do not add an unavailable service as a required gate.
