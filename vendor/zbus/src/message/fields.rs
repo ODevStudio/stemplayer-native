@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error, IgnoredAny, SeqAccess, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -118,44 +118,83 @@ impl<'de> Visitor<'de> for FieldsVisitor {
         V: SeqAccess<'de>,
     {
         let mut fields = Fields::new();
-        while let Some((code, value)) = visitor.next_element::<(FieldCode, Value<'de>)>()? {
-            match code {
-                FieldCode::Path => {
-                    fields.path = Some(ObjectPath::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Interface => {
-                    fields.interface =
-                        Some(InterfaceName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Member => {
-                    fields.member = Some(MemberName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::ErrorName => {
-                    fields.error_name = Some(ErrorName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::ReplySerial => {
-                    let value = u32::try_from(value)
-                        .map_err(V::Error::custom)
-                        .and_then(|v| v.try_into().map_err(V::Error::custom))?;
-                    fields.reply_serial = Some(value)
-                }
-                FieldCode::Destination => {
-                    fields.destination = Some(BusName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Sender => {
-                    fields.sender = Some(UniqueName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Signature => {
-                    fields.signature =
-                        Cow::Owned(Signature::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::UnixFDs => {
-                    fields.unix_fds = Some(u32::try_from(value).map_err(V::Error::custom)?)
-                }
+        while visitor
+            .next_element_seed(FieldVisitor(&mut fields))?
+            .is_some()
+        {}
+        Ok(fields)
+    }
+}
+
+// Read the code first so extensions can be skipped without building a Value tree.
+struct FieldVisitor<'a, 'de>(&'a mut Fields<'de>);
+
+impl<'de> DeserializeSeed<'de> for FieldVisitor<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_tuple(2, self)
+    }
+}
+
+impl<'de> Visitor<'de> for FieldVisitor<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a D-Bus header field")
+    }
+
+    fn visit_seq<V: SeqAccess<'de>>(self, mut visitor: V) -> Result<(), V::Error> {
+        let code = visitor
+            .next_element::<FieldCode>()?
+            .ok_or_else(|| V::Error::invalid_length(0, &self))?;
+        let mut value = || {
+            visitor
+                .next_element::<Value<'de>>()?
+                .ok_or_else(|| V::Error::custom("missing header field value"))
+        };
+        let fields = self.0;
+        match code {
+            FieldCode::Invalid => return Err(V::Error::custom("invalid header field code 0")),
+            FieldCode::Unknown => {
+                visitor
+                    .next_element::<IgnoredAny>()?
+                    .ok_or_else(|| V::Error::custom("missing header field value"))?;
+            }
+            FieldCode::Path => {
+                fields.path = Some(ObjectPath::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::Interface => {
+                fields.interface =
+                    Some(InterfaceName::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::Member => {
+                fields.member = Some(MemberName::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::ErrorName => {
+                fields.error_name = Some(ErrorName::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::ReplySerial => {
+                let serial = u32::try_from(value()?)
+                    .map_err(V::Error::custom)
+                    .and_then(|v| v.try_into().map_err(V::Error::custom))?;
+                fields.reply_serial = Some(serial)
+            }
+            FieldCode::Destination => {
+                fields.destination = Some(BusName::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::Sender => {
+                fields.sender = Some(UniqueName::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::Signature => {
+                fields.signature =
+                    Cow::Owned(Signature::try_from(value()?).map_err(V::Error::custom)?)
+            }
+            FieldCode::UnixFDs => {
+                fields.unix_fds = Some(u32::try_from(value()?).map_err(V::Error::custom)?)
             }
         }
-
-        Ok(fields)
+        Ok(())
     }
 }
 

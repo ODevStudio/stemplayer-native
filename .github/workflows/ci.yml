@@ -131,6 +131,14 @@ jobs:
           fi
       - name: Enforce dependency policy
         run: cargo deny check
+      - name: Check upstream advisories for the local zbus backport
+        shell: bash
+        run: |
+          # cargo-deny matches registry advisories by source. Review any change
+          # to its zbus advisory tree, currently just the backported RUSTSEC-2026-0724.
+          cd "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/advisory-db-*/
+          git ls-tree HEAD:crates/zbus
+          test "$(git rev-parse HEAD:crates/zbus)" = b31c4c8ba83bdbfd5f9c1ef18df4a198a8f3d3e3
 
   package-windows-preview:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.packages != 'linux-and-macos'

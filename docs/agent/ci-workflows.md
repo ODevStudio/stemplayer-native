@@ -34,6 +34,8 @@ On 2026-10-21 the maintainer approved `RUSTSEC-2026-0370` (`zvariant 5.13.1`), `
 
 These three exact IDs are ignored, not their packages or future vulnerabilities. The workspace `cargo deny check` gate remains required. The product integration test `windows_product_excludes_retired_linux_dbus_packages` rejects any of these packages reachable from the default Windows application graph. Review the exceptions at every Slint/rfd update; remove them once all parents migrate off the retired crates. Linux distribution requires a new dependency and qualification review. See the [security refresh evidence](../qualification/windows-preview-security-refresh.md).
 
+The [local zbus 5.18.0 backport](../../vendor/zbus/PATCHES.md) fixes RUSTSEC-2026-0724 without an advisory exception. cargo-deny matches registry advisories by source, not against local patches. After `cargo deny check`, CI therefore also compares the entire `crates/zbus` Git tree in the same RustSec checkout with the reviewed tree containing only that notice. Any addition, edit or removal blocks the job. Inspect the change and address any applicable advisory before updating the tree ID. Remove the extra check together with the backport.
+
 ### Slint Maintenance Exceptions
 
 On 2026-12-13 the maintainer approved two unmaintained-crate notices. Neither advisory lists a patched version. Slint 1.17.1 and 1.19.1 both require these dependencies:

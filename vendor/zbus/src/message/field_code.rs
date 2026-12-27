@@ -14,6 +14,8 @@ use zvariant::Type;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Deserialize_repr, PartialEq, Eq, Serialize_repr, Type)]
 pub(crate) enum FieldCode {
+    /// The D-Bus specification reserves code zero as invalid.
+    Invalid = 0,
     /// Code for [`Field::Path`](enum.Field.html#variant.Path).
     Path = 1,
     /// Code for [`Field::Interface`](enum.Field.html#variant.Interface).
@@ -32,4 +34,7 @@ pub(crate) enum FieldCode {
     Signature = 8,
     /// Code for [`Field::UnixFDs`](enum.Field.html#variant.UnixFDs).
     UnixFDs = 9,
+    /// D-Bus extensions may define other, nonzero codes.
+    #[serde(other)]
+    Unknown,
 }

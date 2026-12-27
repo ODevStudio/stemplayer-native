@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/symphonia-codec-aac"]
+exclude = ["vendor/symphonia-codec-aac", "vendor/zbus"]
 members = [
     "apps/stemplayer",
     "apps/stemplayer-probe",
@@ -73,6 +73,7 @@ unsafe_code = "deny"
 
 [patch.crates-io]
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+zbus = { path = "vendor/zbus" }
 
 [workspace.lints.clippy]
 all = "deny"
