@@ -17,6 +17,7 @@ stemplayer-domain.workspace = true
 stemplayer-format.workspace = true
 stemplayer-timeline.workspace = true
 symphonia.workspace = true
+symphonia-opus.workspace = true
 
 [lints]
 workspace = true

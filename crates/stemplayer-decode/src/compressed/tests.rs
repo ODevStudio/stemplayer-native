@@ -65,6 +65,22 @@ fn ordinary_opus_is_not_misreported_as_an_invalid_stem_track() {
     let error = validate_parameters(1, None, &opus, true).unwrap_err();
     assert_eq!(error.code, ErrorCode::CodecUnsupported);
     assert!(error.summary.as_str().contains("Opus"));
+    opus.sample_rate = Some(48_000);
+    opus.channels = Some(Channels::Positioned(Position::FRONT_LEFT));
+    let mut head = *b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
+    opus.extra_data = Some(Box::new(head));
+    assert!(validate_parameters(1, Some(48_000), &opus, false).is_err());
+    let info = validate_parameters(1, Some(48_000), &opus, true).unwrap();
+    assert_eq!(info.declared_frames, Some(47_688));
+    assert_eq!(
+        validate_parameters(1, Some(100), &opus, true)
+            .unwrap()
+            .declared_frames,
+        None
+    );
+    head[18] = 1;
+    opus.extra_data = Some(Box::new(head));
+    assert!(validate_parameters(1, Some(48_000), &opus, true).is_err());
 }
 
 #[test]

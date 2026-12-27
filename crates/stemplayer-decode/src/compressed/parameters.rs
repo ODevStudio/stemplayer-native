@@ -1,5 +1,7 @@
 use super::*;
-use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S32BE,
+};
 
 pub(super) fn validate_parameters(
     track_id: u32,
@@ -7,6 +9,7 @@ pub(super) fn validate_parameters(
     parameters: &AudioCodecParameters,
     ordinary: bool,
 ) -> Result<CompressedTrackInfo, PlayerError> {
+    let mut pre_skip = 0;
     let codec = if parameters.codec == CODEC_ID_AAC {
         if parameters.profile != Some(CODEC_PROFILE_AAC_LC) {
             return Err(PlayerError::new(
@@ -28,11 +31,33 @@ pub(super) fn validate_parameters(
         CompressedCodec::Mp3
     } else if ordinary && parameters.codec == CODEC_ID_VORBIS {
         CompressedCodec::Vorbis
+    } else if ordinary && parameters.codec == CODEC_ID_OPUS {
+        let head = parameters.extra_data.as_deref().unwrap_or_default();
+        if head.len() != 19
+            || &head[..9] != b"OpusHead\x01"
+            || head[18] != 0
+            || parameters.sample_rate != Some(48_000)
+            || !matches!(head[9], 1 | 2)
+            || parameters
+                .channels
+                .as_ref()
+                .is_none_or(|layout| layout.count() != usize::from(head[9]))
+        {
+            return Err(PlayerError::new(
+                ErrorCode::CodecUnsupported,
+                "Opus requires a mono or stereo Ogg Opus header",
+            ));
+        }
+        pre_skip = u16::from_le_bytes([head[10], head[11]]);
+        CompressedCodec::Opus
     } else if ordinary
         && matches!(
             parameters.codec,
             CODEC_ID_PCM_S8
                 | CODEC_ID_PCM_U8
+                | CODEC_ID_PCM_S16BE
+                | CODEC_ID_PCM_S24BE
+                | CODEC_ID_PCM_S32BE
                 | CODEC_ID_PCM_S16LE
                 | CODEC_ID_PCM_S24LE
                 | CODEC_ID_PCM_S32LE
@@ -44,8 +69,6 @@ pub(super) fn validate_parameters(
     } else {
         let summary = if !ordinary {
             "Compressed track must use AAC-LC or ALAC"
-        } else if parameters.codec == CODEC_ID_OPUS {
-            "Opus audio is not supported. Choose Ogg Vorbis instead"
         } else {
             "This audio codec is not supported"
         };
@@ -96,7 +119,10 @@ pub(super) fn validate_parameters(
                 .bits_per_sample
                 .and_then(|value| u8::try_from(value).ok())
         },
-        declared_frames,
+        // The Ogg demuxer reports the final granule (already end-trimmed), not
+        // the number of audible frames. Keep packet seeks in granule units.
+        declared_frames: declared_frames.and_then(|len| len.checked_sub(u64::from(pre_skip))),
+        pre_skip,
         timeline: None,
         identity: None,
         media_frames: declared_frames,
