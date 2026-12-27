@@ -1,10 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::local_media::{LocalMedia, classify, wav_role};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use stemplayer_domain::{ErrorCode, PlayerError};
+use stemplayer_format::FileIdentity;
 
-const MAX_PLAYLIST_ITEMS: usize = 512;
+pub(crate) mod m3u;
+pub(crate) mod properties;
+
+const MAX_PLAYLIST_ITEMS: usize = stemplayer_platform::MAX_PLAYLIST_SOURCES;
+// Includes the folder for the SourceLocator::LocalPath sent to the controller.
+const MAX_PATH_BYTES: usize = 1024;
 const MAX_SCANNED_FILES: usize = 4_096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,6 +31,7 @@ pub struct Playlist {
     repeat: bool,
     remaining: Vec<usize>,
     history: Vec<usize>,
+    queued: VecDeque<usize>,
 }
 
 impl Playlist {
@@ -72,17 +80,18 @@ impl Playlist {
     }
 
     pub fn restore(sources: &[String], selected_source: Option<&str>) -> Self {
+        // A saved playlist is an ordered list of paths, not a rescan of the
+        // library. The controller validates each source when it is opened.
         let mut seen = BTreeSet::new();
         let items = sources
             .iter()
             .take(MAX_PLAYLIST_ITEMS)
-            .filter_map(|source| {
-                let path = PathBuf::from(source);
-                let item = discover(std::slice::from_ref(&path))
-                    .ok()?
-                    .into_iter()
-                    .next()?;
-                (supported_source(&item.source) && seen.insert(item.source.clone())).then_some(item)
+            .filter(|source| source.len() <= MAX_PATH_BYTES)
+            .map(Path::new)
+            .filter(|path| is_local_track(path) && seen.insert(*path))
+            .map(|path| PlaylistItem {
+                label: file_label(path),
+                source: path.to_owned(),
             })
             .collect::<Vec<_>>();
         let focus = selected_source
@@ -102,6 +111,7 @@ impl Playlist {
         }
     }
 
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(String, bool)> {
         self.items
             .iter()
@@ -114,6 +124,34 @@ impl Playlist {
         self.focus
     }
 
+    pub fn active(&self) -> Option<usize> {
+        self.active
+    }
+
+    pub fn row_states(&self) -> impl ExactSizeIterator<Item = (&str, bool, i32)> {
+        let mut positions = [0; MAX_PLAYLIST_ITEMS];
+        for (position, &index) in self.queued.iter().enumerate() {
+            positions[index] = (position + 1) as i32;
+        }
+        self.items.iter().enumerate().map(move |(index, item)| {
+            (
+                item.label.as_str(),
+                self.selected.contains(&index),
+                positions[index],
+            )
+        })
+    }
+
+    pub fn focused_path(&self) -> Option<&Path> {
+        Some(&self.items.get(self.focus?)?.source)
+    }
+
+    pub fn selected_paths(&self) -> impl Iterator<Item = &Path> {
+        self.selected
+            .iter()
+            .map(|&index| self.items[index].source.as_path())
+    }
+
     pub fn sources(&self) -> Vec<String> {
         self.items
             .iter()
@@ -121,21 +159,34 @@ impl Playlist {
             .collect()
     }
 
-    pub fn selected_source(&self) -> Option<String> {
-        self.focus
-            .and_then(|index| self.items.get(index))
-            .and_then(|item| item.source.to_str())
-            .map(str::to_owned)
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.items.iter().map(|item| item.source.clone()).collect()
     }
 
+    pub fn selected_source(&self) -> Option<String> {
+        self.focused_path()?.to_str().map(str::to_owned)
+    }
+
+    pub fn active_path(&self) -> Option<&Path> {
+        Some(&self.items.get(self.active?)?.source)
+    }
+
+    #[cfg(test)]
     pub fn active_source(&self) -> Option<PathBuf> {
-        self.active
-            .and_then(|index| self.items.get(index))
-            .map(|item| item.source.clone())
+        self.active_path().map(Path::to_owned)
     }
 
     pub fn select(&mut self, index: usize, control: bool, shift: bool) -> bool {
         if index >= self.items.len() {
+            return false;
+        }
+        if !control
+            && !shift
+            && self.focus == Some(index)
+            && self.anchor == Some(index)
+            && self.selected.len() == 1
+            && self.selected.contains(&index)
+        {
             return false;
         }
         if shift {
@@ -160,11 +211,41 @@ impl Playlist {
 
     pub fn select_context(&mut self, index: usize) -> bool {
         if self.selected.contains(&index) {
-            self.focus = Some(index);
-            true
+            self.focus.replace(index) != Some(index)
         } else {
             self.select(index, false, false)
         }
+    }
+
+    pub fn find(&self, query: &str, step: i32) -> Option<usize> {
+        let count = self.items.len();
+        if count == 0 || query.is_empty() || query.len() > 1024 {
+            return None;
+        }
+        let query = query.to_lowercase();
+        let focus = self.focus.unwrap_or(0);
+        (0..count)
+            .map(|distance| match step {
+                0 => distance,
+                1 => (focus + distance + 1) % count,
+                _ => (focus + count - distance - 1) % count,
+            })
+            .find(|&index| self.items[index].label.to_lowercase().contains(&query))
+    }
+
+    pub fn queue_selected(&mut self, first: bool) {
+        self.unqueue_selected();
+        if first {
+            for &index in self.selected.iter().rev() {
+                self.queued.push_front(index);
+            }
+        } else {
+            self.queued.extend(self.selected.iter().copied());
+        }
+    }
+
+    pub fn unqueue_selected(&mut self) {
+        self.queued.retain(|index| !self.selected.contains(index));
     }
 
     pub fn navigate(&mut self, index: usize, control: bool, shift: bool) -> bool {
@@ -172,8 +253,7 @@ impl Playlist {
             return false;
         }
         if control && !shift {
-            self.focus = Some(index);
-            true
+            self.focus.replace(index) != Some(index)
         } else {
             self.select(index, control, shift)
         }
@@ -187,6 +267,7 @@ impl Playlist {
 
     pub fn activate(&mut self, index: usize) -> Option<PathBuf> {
         let source = self.activate_index(index)?;
+        self.queued.retain(|&queued| queued != index);
         self.history.clear();
         self.rebuild_shuffle();
         Some(source)
@@ -227,8 +308,9 @@ impl Playlist {
 
     fn next_with_repeat(&mut self, repeat: bool) -> Option<(usize, PathBuf)> {
         let active = self.active?;
+        let queued = !self.queued.is_empty();
         let index = self.next_index(repeat, true)?;
-        if self.shuffle && index != active {
+        if (self.shuffle || queued || !self.history.is_empty()) && index != active {
             if self.history.len() == MAX_PLAYLIST_ITEMS {
                 self.history.remove(0);
             }
@@ -240,6 +322,13 @@ impl Playlist {
 
     fn next_index(&mut self, repeat: bool, advance: bool) -> Option<usize> {
         let active = self.active?;
+        if let Some(&next) = self.queued.front() {
+            if advance {
+                self.queued.pop_front();
+                self.remaining.retain(|&index| index != next);
+            }
+            return Some(next);
+        }
         let index = if self.shuffle {
             if self.remaining.is_empty() && repeat {
                 self.rebuild_shuffle();
@@ -261,12 +350,13 @@ impl Playlist {
 
     pub fn previous(&mut self) -> Option<(usize, PathBuf)> {
         let active = self.active?;
-        let index = if self.shuffle {
-            let index = self.history.pop()?;
-            if !self.remaining.contains(&active) {
+        let index = if let Some(index) = self.history.pop() {
+            if self.shuffle && !self.remaining.contains(&active) {
                 self.remaining.push(active);
             }
             index
+        } else if self.shuffle {
+            return None;
         } else {
             active
                 .checked_sub(1)
@@ -310,6 +400,10 @@ impl Playlist {
         let active = self
             .active
             .map(|index| index.saturating_sub(self.selected.range(..index).count()));
+        self.unqueue_selected();
+        for index in &mut self.queued {
+            *index -= self.selected.range(..*index).count();
+        }
         self.items = self
             .items
             .drain(..)
@@ -354,16 +448,53 @@ impl Playlist {
         self.focus = self.focus.map(remap);
         self.anchor = self.anchor.map(remap);
         self.active = self.active.map(remap);
+        for index in &mut self.queued {
+            *index = remap(*index);
+        }
         self.history.clear();
         self.rebuild_shuffle();
         true
     }
 }
+
+pub(crate) fn is_local_track(path: &Path) -> bool {
+    if !path.is_absolute() || classify(path).is_none() {
+        return false;
+    }
+    path.components().all(|part| match part {
+        Component::Prefix(prefix) => matches!(prefix.kind(), std::path::Prefix::Disk(_)),
+        Component::RootDir | Component::CurDir => true,
+        Component::ParentDir => false,
+        Component::Normal(name) => name.to_str().is_some_and(|text| {
+            !text.chars().any(char::is_control) && (!cfg!(windows) || !text.contains([':', '"']))
+        }),
+    })
+}
+
 pub fn discover(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
     if inputs.len() > MAX_PLAYLIST_ITEMS {
         return Err(error("Too many dropped playlist entries"));
     }
+    if let [path] = inputs
+        && m3u::is_playlist(path)
+    {
+        return m3u::load(path);
+    }
+    if inputs.iter().any(|path| m3u::is_playlist(path)) {
+        return Err(error("Open one local playlist at a time"));
+    }
+    let items = discover_local(inputs)?;
+    if items.is_empty() {
+        return Err(error("No supported audio or complete stem sets found"));
+    }
+    Ok(items)
+}
+
+fn discover_local(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
     let mut candidates = BTreeSet::new();
+    // One directory pass per folder, even when a playlist lists every stem.
+    // An explicitly dropped directory includes all sources (no prefix filter).
+    let mut scans = BTreeMap::<&Path, Option<BTreeSet<String>>>::new();
     for input in inputs {
         let metadata = fs::symlink_metadata(input)
             .map_err(|source| error("Dropped source is unavailable").with_source(source))?;
@@ -371,31 +502,35 @@ pub fn discover(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
             return Err(error("Dropped sources cannot be symbolic links"));
         }
         if metadata.is_dir() {
-            collect_directory(input, None, &mut candidates)?;
+            scans.insert(input, None);
         } else if metadata.is_file() {
             candidates.insert(input.clone());
-            if let Some(prefix) = wav_prefix(input)
+            if let Some((prefix, _)) = wav_role(input)
                 && let Some(parent) = input.parent()
+                && let Some(prefixes) = scans.entry(parent).or_insert_with(|| Some(BTreeSet::new()))
             {
-                collect_directory(parent, Some(&prefix), &mut candidates)?;
+                prefixes.insert(prefix.to_ascii_lowercase());
             }
         }
+    }
+    for (directory, prefixes) in scans {
+        collect_directory(directory, prefixes.as_ref(), &mut candidates)?;
     }
 
     let mut items = Vec::new();
     let mut wav_groups = BTreeMap::<(PathBuf, String), WavGroup>::new();
     let mut manifest_files = BTreeSet::new();
     for path in candidates {
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        if matches_extension(extension, &["m4a", "mp4", "mp3", "flac", "ogg", "oga"]) {
+        let kind = classify(&path);
+        if matches!(
+            kind,
+            Some(LocalMedia::Audio | LocalMedia::M4a | LocalMedia::StemMp4)
+        ) {
             items.push(PlaylistItem {
                 label: file_label(&path),
                 source: path,
             });
-        } else if extension.eq_ignore_ascii_case("json") {
+        } else if kind == Some(LocalMedia::Manifest) {
             if let Some(manifest) = valid_manifest(&path) {
                 let parent = path.parent().unwrap_or_else(|| Path::new("."));
                 manifest_files.extend(
@@ -409,23 +544,13 @@ pub fn discover(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
                     source: path,
                 });
             }
-        } else if let Some(prefix) = wav_prefix(&path) {
-            let Some(role) = wav_role(&path) else {
-                continue;
-            };
+        } else if let Some((prefix, role)) = wav_role(&path) {
             let parent = path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
-            let group = wav_groups
-                .entry((parent, prefix.clone()))
-                .or_insert_with(|| WavGroup::new(prefix));
+            let group = wav_groups.entry((parent, prefix.to_owned())).or_default();
             group.add(role, path);
-        } else if extension.eq_ignore_ascii_case("wav") {
-            items.push(PlaylistItem {
-                label: file_label(&path),
-                source: path,
-            });
         }
     }
     items.extend(wav_groups.into_iter().filter_map(|((parent, _), group)| {
@@ -440,17 +565,10 @@ pub fn discover(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
         {
             return None;
         }
+        let source = group.paths.into_iter().flatten().next()?;
         Some(PlaylistItem {
-            label: if group.prefix.is_empty() {
-                parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("WAV bundle")
-                    .to_owned()
-            } else {
-                group.prefix
-            },
-            source: group.paths.into_iter().flatten().next()?,
+            label: file_label(&source),
+            source,
         })
     }));
     items.sort_by(|left, right| {
@@ -463,19 +581,12 @@ pub fn discover(inputs: &[PathBuf]) -> Result<Vec<PlaylistItem>, PlayerError> {
     Ok(items)
 }
 
+#[derive(Default)]
 struct WavGroup {
-    prefix: String,
     paths: [Option<PathBuf>; 5],
 }
 
 impl WavGroup {
-    fn new(prefix: String) -> Self {
-        Self {
-            prefix,
-            paths: std::array::from_fn(|_| None),
-        }
-    }
-
     fn add(&mut self, role: usize, path: PathBuf) {
         if self.paths[role].is_none() {
             self.paths[role] = Some(path);
@@ -489,7 +600,7 @@ impl WavGroup {
 
 fn collect_directory(
     directory: &Path,
-    wav_prefix_filter: Option<&str>,
+    wav_prefixes: Option<&BTreeSet<String>>,
     candidates: &mut BTreeSet<PathBuf>,
 ) -> Result<(), PlayerError> {
     for (index, entry) in fs::read_dir(directory)
@@ -508,8 +619,9 @@ fn collect_directory(
             continue;
         }
         let path = entry.path();
-        if wav_prefix_filter.is_none_or(|prefix| {
-            wav_prefix(&path).is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        if wav_prefixes.is_none_or(|prefixes| {
+            wav_role(&path)
+                .is_some_and(|(candidate, _)| prefixes.contains(&candidate.to_ascii_lowercase()))
         }) {
             candidates.insert(path);
         }
@@ -517,459 +629,42 @@ fn collect_directory(
     Ok(())
 }
 
-fn supported_source(path: &Path) -> bool {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let cancelled = std::sync::atomic::AtomicBool::new(false);
-    match extension.as_str() {
-        "mp4" => stemplayer_decode::inspect_compressed_container(path, &cancelled).is_ok(),
-        "m4a" => {
-            stemplayer_decode::inspect_compressed_container(path, &cancelled).is_ok()
-                || stemplayer_decode::inspect_audio_file(path).is_ok()
-        }
-        "mp3" | "flac" | "ogg" | "oga" => stemplayer_decode::inspect_audio_file(path).is_ok(),
-        "wav" if wav_prefix(path).is_none() => stemplayer_decode::inspect_audio_file(path).is_ok(),
-        "json" | "wav" => stemplayer_platform::select_local_source(path)
-            .and_then(|group| stemplayer_format::StudioBundle::inspect(group, false, &cancelled))
-            .is_ok(),
-        _ => false,
-    }
-}
-
 fn valid_manifest(path: &Path) -> Option<stemplayer_format::StudioManifest> {
-    let metadata = fs::metadata(path).ok()?;
-    if metadata.len() > stemplayer_format::MAX_MANIFEST_BYTES as u64 {
+    let (file, identity) = FileIdentity::open(path).ok()?;
+    if identity.len() > stemplayer_format::MAX_MANIFEST_BYTES as u64 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    fs::File::open(path)
-        .ok()?
+    let mut bytes = Vec::with_capacity(identity.len() as usize);
+    (&file)
         .take(stemplayer_format::MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
+    identity.ensure_file(&file).ok()?;
     stemplayer_format::parse_manifest(&bytes).ok()
 }
 
-fn wav_prefix(path: &Path) -> Option<String> {
-    if !path
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("wav"))
-    {
-        return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    let (prefix, role) = stem.rsplit_once('.').unwrap_or(("", stem));
-    wav_role_name(role).map(|_| prefix.to_owned())
-}
-
-fn wav_role(path: &Path) -> Option<usize> {
-    let stem = path.file_stem()?.to_str()?;
-    wav_role_name(stem.rsplit('.').next()?)
-}
-
-fn wav_role_name(role: &str) -> Option<usize> {
-    ["drums", "bass", "other", "vocals", "master"]
-        .iter()
-        .position(|candidate| candidate.eq_ignore_ascii_case(role))
-}
-
 fn file_label(path: &Path) -> String {
+    if let Some((prefix, _)) = wav_role(path) {
+        return if prefix.is_empty() {
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .unwrap_or("WAV bundle")
+                .to_owned()
+        } else {
+            prefix.to_owned()
+        };
+    }
     path.file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("Track")
         .to_owned()
 }
 
-fn matches_extension(extension: &str, supported: &[&str]) -> bool {
-    supported
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-}
-
 fn error(summary: &str) -> PlayerError {
     PlayerError::new(ErrorCode::ManifestInvalid, summary)
-        .with_user_action("Choose supported stem files")
+        .with_user_action("Choose supported audio, stems or a local playlist")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn discovers_containers_manifests_and_role_suffixed_wav_bundles() {
-        let root = std::env::temp_dir().join(format!(
-            "stemplayer-playlist-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("first.stem.mp4"), []).unwrap();
-        for role in ["drums", "bass", "other", "vocals"] {
-            fs::write(root.join(format!("second.{role}.wav")), []).unwrap();
-        }
-        let items = discover(std::slice::from_ref(&root)).unwrap();
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect::<Vec<_>>(),
-            ["first.stem", "second"]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn playlist_scan_limit_counts_unsupported_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "stemplayer-playlist-limit-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        for index in 0..=MAX_SCANNED_FILES {
-            fs::create_dir(root.join(index.to_string())).unwrap();
-        }
-
-        let result = discover(std::slice::from_ref(&root));
-
-        fs::remove_dir_all(root).unwrap();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn active_selection_is_not_reopened() {
-        let mut playlist = Playlist::default();
-        playlist.append(vec![PlaylistItem {
-            label: "Track".to_owned(),
-            source: PathBuf::from("track.stem.m4a"),
-        }]);
-
-        assert_eq!(
-            playlist.activate_selected(),
-            Some(PathBuf::from("track.stem.m4a"))
-        );
-        assert_eq!(playlist.activate_for_play(true), None);
-        assert_eq!(
-            playlist.activate_for_play(false),
-            Some(PathBuf::from("track.stem.m4a"))
-        );
-    }
-
-    #[test]
-    fn playlist_navigation_supports_previous_repeat_and_shuffle() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..4).map(item).collect());
-        playlist.activate(1);
-
-        assert_eq!(playlist.previous(), Some((0, item(0).source)));
-        assert_eq!(playlist.previous(), None);
-        playlist.set_repeat(true);
-        assert_eq!(playlist.previous(), Some((3, item(3).source)));
-        assert_eq!(playlist.next(), Some((0, item(0).source)));
-        playlist.activate(3);
-        assert_eq!(playlist.next_after_error(), None);
-        playlist.activate(0);
-
-        playlist.set_repeat(false);
-        playlist.set_shuffle(true);
-        let shuffled = (0..3)
-            .map(|_| playlist.next().unwrap().0)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(shuffled, BTreeSet::from([1, 2, 3]));
-        assert_eq!(playlist.next(), None);
-    }
-
-    #[test]
-    fn upcoming_source_matches_the_next_track_without_activating_it() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..4).map(item).collect());
-        playlist.activate(0);
-
-        assert_eq!(playlist.upcoming_source(), Some(item(1).source));
-        assert_eq!(playlist.active, Some(0));
-        assert_eq!(playlist.next(), Some((1, item(1).source)));
-
-        playlist.set_shuffle(true);
-        let upcoming = playlist.upcoming_source().unwrap();
-        assert_eq!(playlist.upcoming_source().unwrap(), upcoming);
-        assert_eq!(playlist.active, Some(1));
-        assert_eq!(playlist.next().unwrap().1, upcoming);
-    }
-
-    #[test]
-    fn failed_tracks_exhaust_the_playlist_even_with_repeat_and_shuffle() {
-        for shuffle in [false, true] {
-            let mut playlist = Playlist::default();
-            playlist.append((0..4).map(item).collect());
-            playlist.activate(0);
-            playlist.set_repeat(true);
-            playlist.set_shuffle(shuffle);
-
-            let skipped = (0..3)
-                .map(|_| playlist.next_after_error().unwrap().0)
-                .collect::<BTreeSet<_>>();
-
-            assert_eq!(skipped, BTreeSet::from([1, 2, 3]));
-            assert_eq!(playlist.next_after_error(), None);
-            assert_eq!(playlist.next_after_error(), None);
-        }
-    }
-
-    fn item(index: usize) -> PlaylistItem {
-        PlaylistItem {
-            label: format!("Track {index}"),
-            source: PathBuf::from(format!("track-{index}.mp3")),
-        }
-    }
-
-    #[test]
-    fn append_selects_the_first_new_track_without_changing_the_active_track() {
-        let mut playlist = Playlist::default();
-        assert_eq!(
-            playlist.append(vec![item(0), item(1)]),
-            Some(item(0).source)
-        );
-        assert_eq!(playlist.activate(1), Some(item(1).source));
-        let added = (1..600).map(item).collect();
-
-        assert_eq!(playlist.append(added), None);
-        assert_eq!(playlist.items.len(), MAX_PLAYLIST_ITEMS);
-        assert_eq!(playlist.items[0], item(0));
-        assert_eq!(playlist.items[1], item(1));
-        assert_eq!(playlist.active, Some(1));
-        assert_eq!(playlist.selected(), Some(2));
-        assert_eq!(playlist.selected, BTreeSet::from([2]));
-        assert_eq!(playlist.active_source(), Some(item(1).source));
-        assert_eq!(playlist.append(vec![item(0), item(600)]), None);
-        assert_eq!(playlist.selected(), Some(2));
-        assert_eq!(playlist.active, Some(1));
-    }
-
-    #[test]
-    fn selection_supports_click_control_shift_and_select_all() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..6).map(item).collect());
-
-        playlist.select(1, false, false);
-        assert_eq!(playlist.selected, BTreeSet::from([1]));
-        playlist.select(3, true, false);
-        assert_eq!(playlist.selected, BTreeSet::from([1, 3]));
-        playlist.select(5, false, true);
-        assert_eq!(playlist.selected, BTreeSet::from([3, 4, 5]));
-        playlist.select(1, true, true);
-        assert_eq!(playlist.selected, BTreeSet::from([1, 2, 3, 4, 5]));
-        playlist.select(3, true, false);
-        assert_eq!(playlist.selected, BTreeSet::from([1, 2, 4, 5]));
-        playlist.select_all();
-        assert_eq!(playlist.selected, BTreeSet::from([0, 1, 2, 3, 4, 5]));
-    }
-
-    #[test]
-    fn keyboard_navigation_preserves_selection_and_range_anchor() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..6).map(item).collect());
-        playlist.select(1, false, false);
-
-        assert!(playlist.navigate(3, true, false));
-        assert_eq!(playlist.selected(), Some(3));
-        assert_eq!(playlist.selected, BTreeSet::from([1]));
-        assert!(playlist.navigate(4, false, true));
-        assert_eq!(playlist.selected, BTreeSet::from([1, 2, 3, 4]));
-        assert!(playlist.navigate(0, true, true));
-        assert_eq!(playlist.selected, BTreeSet::from([0, 1, 2, 3, 4]));
-        assert!(!playlist.navigate(6, false, false));
-        assert_eq!(playlist.selected(), Some(0));
-        assert!(playlist.navigate(5, false, false));
-        assert_eq!(playlist.selected, BTreeSet::from([5]));
-        assert!(playlist.remove_selected());
-        assert_eq!(playlist.items.len(), 5);
-    }
-
-    #[test]
-    fn repeating_navigation_has_bounded_shuffle_history_only() {
-        for shuffle in [false, true] {
-            let mut playlist = Playlist::default();
-            playlist.append((0..3).map(item).collect());
-            playlist.set_repeat(true);
-            playlist.set_shuffle(shuffle);
-            for _ in 0..MAX_PLAYLIST_ITEMS * 3 {
-                assert!(playlist.next().is_some());
-                assert!(playlist.history.len() <= MAX_PLAYLIST_ITEMS);
-            }
-            if shuffle {
-                assert!(playlist.previous().is_some());
-            } else {
-                assert!(playlist.history.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn context_selection_preserves_selected_rows() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..4).map(item).collect());
-        playlist.select(1, false, false);
-        playlist.select(2, true, false);
-
-        playlist.select_context(1);
-        assert_eq!(playlist.selected, BTreeSet::from([1, 2]));
-        playlist.select_context(3);
-        assert_eq!(playlist.selected, BTreeSet::from([3]));
-    }
-
-    #[test]
-    fn removal_reselects_the_next_or_previous_last_item() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..5).map(item).collect());
-        playlist.activate(4);
-        playlist.select(0, false, false);
-        assert!(playlist.remove_selected());
-        assert_eq!(playlist.selected(), Some(0));
-        assert_eq!(playlist.active, Some(3));
-
-        playlist.select(1, false, false);
-        assert!(playlist.remove_selected());
-        assert_eq!(playlist.selected(), Some(1));
-        assert_eq!(playlist.active, Some(2));
-
-        playlist.activate(0);
-        playlist.select(2, false, false);
-        assert!(playlist.remove_selected());
-        assert_eq!(playlist.selected(), Some(1));
-        assert_eq!(playlist.active, Some(0));
-    }
-
-    #[test]
-    fn removing_all_items_clears_playlist() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..3).map(item).collect());
-        playlist.active = None;
-        playlist.select_all();
-
-        assert!(playlist.remove_selected());
-        assert!(playlist.items.is_empty());
-        assert_eq!(playlist.selected(), None);
-        assert_eq!(playlist.next(), None);
-    }
-
-    #[test]
-    fn removing_active_item_disables_automatic_advance() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..4).map(item).collect());
-        playlist.activate(1);
-        playlist.select(1, false, false);
-        playlist.select(2, true, false);
-
-        assert!(playlist.remove_selected());
-        assert_eq!(playlist.sources(), vec!["track-0.mp3", "track-3.mp3"]);
-        assert_eq!(playlist.active, None);
-        assert_eq!(playlist.selected(), None);
-        assert_eq!(playlist.next(), None);
-    }
-
-    #[test]
-    fn moving_items_preserves_selection_focus_and_active_source() {
-        let mut playlist = Playlist::default();
-        playlist.append((0..5).map(item).collect());
-        playlist.activate(1);
-        playlist.select(3, true, false);
-
-        assert!(playlist.move_item(1, 4));
-        assert_eq!(
-            playlist.sources(),
-            vec![
-                "track-0.mp3",
-                "track-2.mp3",
-                "track-3.mp3",
-                "track-4.mp3",
-                "track-1.mp3",
-            ]
-        );
-        assert_eq!(playlist.selected, BTreeSet::from([2, 4]));
-        assert_eq!(playlist.focus, Some(2));
-        assert_eq!(playlist.anchor, Some(2));
-        assert_eq!(playlist.active, Some(4));
-        assert!(!playlist.move_item(4, 4));
-        assert!(!playlist.move_item(8, 0));
-    }
-    #[test]
-    fn discovers_ordinary_formats_without_promoting_incomplete_wav_stems() {
-        let root = std::env::temp_dir().join(format!(
-            "stemplayer-audio-playlist-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        for name in [
-            "one.mp3",
-            "two.flac",
-            "three.ogg",
-            "four.oga",
-            "five.wav",
-            "incomplete.drums.wav",
-        ] {
-            fs::write(root.join(name), []).unwrap();
-        }
-        let items = discover(std::slice::from_ref(&root)).unwrap();
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect::<Vec<_>>(),
-            ["five", "four", "one", "three", "two"]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn restore_preserves_order_deduplicates_and_falls_back() {
-        let root = std::env::temp_dir().join(format!(
-            "stemplayer-playlist-restore-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        let first = root.join("first.mp3");
-        let second = root.join("second.flac");
-        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/stemplayer-decode/tests/fixtures");
-        fs::copy(fixture_root.join("stereo.mp3"), &first).unwrap();
-        fs::copy(fixture_root.join("stereo.flac"), &second).unwrap();
-        let corrupt = root.join("corrupt.ogg");
-        fs::write(&corrupt, b"not audio").unwrap();
-        let sources = vec![
-            second.to_string_lossy().into_owned(),
-            root.join("missing.ogg").to_string_lossy().into_owned(),
-            corrupt.to_string_lossy().into_owned(),
-            first.to_string_lossy().into_owned(),
-            second.to_string_lossy().into_owned(),
-        ];
-        let restored = Playlist::restore(&sources, Some(first.to_string_lossy().as_ref()));
-        assert_eq!(
-            restored.sources(),
-            vec![sources[0].clone(), sources[3].clone()]
-        );
-        assert_eq!(restored.selected(), Some(1));
-
-        let fallback = Playlist::restore(&sources, Some("missing"));
-        assert_eq!(fallback.selected(), Some(0));
-        fs::remove_dir_all(root).unwrap();
-    }
-}
+mod tests;

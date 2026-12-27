@@ -14,6 +14,7 @@ Start with the smallest document that answers the task. This index is for contri
 - [Security](../SECURITY.md)
 - [Windows hobby preview](release/windows-preview.md)
 - [Compatibility](compatibility.md)
+- [Local audio and playlist profiles](formats/local-audio.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Documentation policy](maintenance/documentation-policy.md)
 - [Test strategy](maintenance/test-strategy.md)

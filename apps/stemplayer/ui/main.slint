@@ -1,15 +1,17 @@
 import { Button, CheckBox, ComboBox, HorizontalBox, LineEdit, Palette, ScrollView, TextEdit, VerticalBox } from "std-widgets.slint";
 
 import { StemDeckRow, VerticalGainFader, WaveformRow } from "deck.slint";
-import { IconButton, PlaylistPanel, PlaylistRow } from "chrome.slint";
+import { IconButton, PlaylistAction, PlaylistPanel, PlaylistRow } from "chrome.slint";
 export component AppWindow inherits Window {
     title: "Stemplayer Native";
+    forward-focus: shortcuts;
     in-out property <image> app-icon: @image-url("../assets/stemplayer.png");
     icon: root.app-icon;
     preferred-width: 780px;
     preferred-height: 620px;
     min-width: 560px;
-    min-height: root.playlist-items.length > 0
+    min-height: root.minimum-window-height;
+    out property <length> minimum-window-height: root.playlist-items.length > 0
         ? 296px + (root.playlist-expanded ? min(190px, 34px + root.playlist-items.length * 28px) : 34px)
         : 288px;
     background: Palette.background;
@@ -46,6 +48,12 @@ export component AppWindow inherits Window {
     in property <[PlaylistRow]> playlist-items: [];
     in-out property <int> playlist-index: 0;
     in-out property <bool> playlist-expanded: true;
+    in-out property <bool> playlist-finding: false;
+    in property <int> playlist-active-index: -1;
+    in property <bool> playlist-queued-selection;
+    in property <bool> playlist-busy;
+    private property <string> properties-title;
+    private property <string> properties-details;
     in-out property <float> playlist-expanded-window-height: 620;
     in property <string> buffering-text: "";
     in property <string> output-rate-text: "Output rate unavailable";
@@ -124,6 +132,14 @@ export component AppWindow inherits Window {
     callback select-all-playlist-items();
     callback remove-playlist-items();
     callback activate-playlist-item(int);
+    callback playlist-command(PlaylistAction);
+    callback selected-paths() -> string;
+    callback find-track(string, int) -> bool;
+    public function show-properties(title: string, details: string) {
+        root.properties-title = title;
+        root.properties-details = details;
+        properties-popup.show();
+    }
     callback playlist-expansion-changed(bool);
     callback tick();
 
@@ -161,7 +177,7 @@ export component AppWindow inherits Window {
 
     shortcuts := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.Space) {
+            if (event.text == Key.Space && !root.playlist-finding) {
                 if (root.can-pause) { root.pause(); }
                 else if (root.can-play || root.playlist-items.length > 0) { root.play(); }
                 accept
@@ -170,15 +186,26 @@ export component AppWindow inherits Window {
             }
         }
         KeyBinding { keys: @keys(Control + O); enabled: root.can-open; activated => { root.open-folder(); } }
+        KeyBinding {
+            keys: @keys(Control + F);
+            enabled: root.playlist-items.length > 0 && !root.url-dialog-visible;
+            activated => {
+                root.settings-visible = false;
+                root.playlist-expanded = true;
+                root.playlist-finding = true;
+            }
+        }
+        KeyBinding { keys: @keys(Control + S); enabled: root.playlist-items.length > 0 && !root.playlist-busy && !root.url-dialog-visible; activated => { root.playlist-command(PlaylistAction.save); } }
         KeyBinding { keys: @keys(Control + U); enabled: root.can-open; activated => { root.url-dialog-visible = true; } }
         KeyBinding {
             keys: @keys(P);
+            enabled: !root.playlist-finding;
             activated => {
                 if (root.can-pause) { root.pause(); }
                 else if (root.can-play || root.playlist-items.length > 0) { root.play(); }
             }
         }
-        KeyBinding { keys: @keys(R); enabled: root.can-mix; activated => { root.reset-mix(); } }
+        KeyBinding { keys: @keys(R); enabled: root.can-mix && !root.playlist-finding; activated => { root.reset-mix(); } }
         KeyBinding {
             keys: @keys(LeftArrow);
             enabled: root.can-seek;
@@ -195,7 +222,7 @@ export component AppWindow inherits Window {
                 root.seek(root.seek-position);
             }
         }
-        KeyBinding { keys: @keys(D); activated => { root.diagnostics-visible = !root.diagnostics-visible; } }
+        KeyBinding { keys: @keys(D); enabled: !root.playlist-finding; activated => { root.diagnostics-visible = !root.diagnostics-visible; } }
         KeyBinding { keys: @keys(Alt + "1"); enabled: root.can-mix && !root.ordinary-audio; activated => { root.drums-muted = !root.drums-muted; root.set-mute(0, root.drums-muted); } }
         KeyBinding { keys: @keys(Alt + "2"); enabled: root.can-mix && !root.ordinary-audio; activated => { root.bass-muted = !root.bass-muted; root.set-mute(1, root.bass-muted); } }
         KeyBinding { keys: @keys(Alt + "3"); enabled: root.can-mix && !root.ordinary-audio; activated => { root.other-muted = !root.other-muted; root.set-mute(2, root.other-muted); } }
@@ -568,6 +595,13 @@ export component AppWindow inherits Window {
             current-track: root.can-seek ? root.source-name : "No track playing";
             selected-index <=> root.playlist-index;
             expanded <=> root.playlist-expanded;
+            finding <=> root.playlist-finding;
+            active-index: root.playlist-active-index;
+            has-queued-selection: root.playlist-queued-selection;
+            busy: root.playlist-busy;
+            command(action) => { root.playlist-command(action); }
+            selected-paths => { root.selected-paths() }
+            find-track(query, step) => { root.find-track(query, step) }
             selected(index, control, shift) => { root.select-playlist-item(index, control, shift); }
             navigated(index, control, shift) => { root.navigate-playlist-item(index, control, shift); }
             context-selected(index) => { root.context-select-playlist-item(index); }
@@ -708,6 +742,33 @@ if root.url-dialog-visible: Rectangle {
         }
     }
 }
+    properties-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(440px, root.width - 32px);
+        height: 180px;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 4px;
+            accessible-role: groupbox;
+            accessible-label: "Track properties";
+            FocusScope {
+                KeyBinding { keys: @keys(Escape); activated => { properties-popup.close(); } }
+                VerticalBox {
+                    padding: 16px;
+                    spacing: 8px;
+                    Text { text: root.properties-title; color: Palette.foreground; font-weight: 700; overflow: elide; }
+                    Text { text: root.properties-details; color: Palette.foreground; font-size: 13px; wrap: word-wrap; vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        Button { text: "Close"; primary: true; clicked => { properties-popup.close(); } }
+                    }
+                }
+            }
+        }
+    }
 }
 }
 }

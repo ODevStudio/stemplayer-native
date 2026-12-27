@@ -6,6 +6,8 @@ use slint::ComponentHandle;
 mod recent_sources;
 mod settings;
 
+#[cfg(all(feature = "local-wav", any(test, not(feature = "development"))))]
+mod local_media;
 #[cfg(all(feature = "local-wav", not(feature = "development")))]
 mod playlist;
 #[cfg(all(feature = "local-wav", any(test, not(feature = "development"))))]
@@ -65,11 +67,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_theme_preference(i32::from(settings.theme));
     app.set_waveform_cache_enabled(settings.waveform_cache_enabled);
     app.set_waveform_cache_limit_index(cache_limit_index(settings.waveform_cache_limit_mb));
-    if let (Some(width), Some(height)) = (settings.window_width, settings.window_height) {
-        app.window()
-            .set_size(slint::LogicalSize::new(width as f32, height as f32));
-        app.set_playlist_expanded_window_height(height as f32);
-    }
     #[cfg(target_os = "windows")]
     {
         let weak = app.as_weak();
@@ -99,17 +96,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             PlaylistRow {
                 label: "Current track".into(),
                 selected: true,
+                queue_position: 0,
             },
             PlaylistRow {
                 label: "Next track".into(),
                 selected: false,
+                queue_position: 0,
             },
             PlaylistRow {
                 label: "Final track".into(),
                 selected: false,
+                queue_position: 0,
             },
         ])));
     }
+    restore_window_size(&app, &settings);
     #[cfg(all(feature = "local-wav", not(feature = "development")))]
     if mode.is_some_and(|value| value == "--play-source")
         && let Some(path) = args.get(1)
@@ -256,6 +257,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn restore_window_size(app: &AppWindow, settings: &stemplayer_platform::LocalSettings) {
+    if let (Some(width), Some(height)) = (settings.window_width, settings.window_height) {
+        // A previous session may have saved the compact, empty window.
+        let height = (height as f32).max(app.get_minimum_window_height());
+        app.window()
+            .set_size(slint::LogicalSize::new(width as f32, height));
+        app.set_playlist_expanded_window_height(height);
+    }
+}
+
 #[cfg(all(feature = "local-wav", not(feature = "development")))]
 fn restore_playlist_at_startup(mode: Option<&str>) -> bool {
     !matches!(mode, Some("--play-source" | "--play-url"))
@@ -263,7 +274,7 @@ fn restore_playlist_at_startup(mode: Option<&str>) -> bool {
 
 #[cfg(all(test, feature = "local-wav", not(feature = "development")))]
 #[test]
-fn explicit_startup_sources_suppress_delayed_playlist_restoration() {
+fn explicit_startup_sources_suppress_playlist_restoration() {
     assert!(restore_playlist_at_startup(None));
     assert!(restore_playlist_at_startup(Some("--ui-smoke")));
     assert!(!restore_playlist_at_startup(Some("--play-source")));

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased source changes
+
+- Restored playlists appear without scanning every file at startup. Only the selected track opens, without autoplay. Offline tracks stay in the list.
+- Added local AIFF PCM and Ogg Opus playback, seeking and waveform analysis.
+- Expanded the track menu with Play, Play next, playback queue controls, Open containing folder, Copy file path and Properties. Removing a track only changes the playlist.
+- Added playlist search, current-track and queue indicators, and bounded local UTF-8 M3U/M3U8 import and export. Selection changes update affected rows without rebuilding the list.
+
 ## 0.1.0-preview.1 (Unreleased)
 
 - Made AAC noise-substitution output deterministic across bounded seeks with a scoped, source-documented Symphonia patch; rejected unresolved copyright placeholders in preview notices.

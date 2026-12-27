@@ -6,7 +6,6 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEve
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use stemplayer_domain::{
@@ -18,11 +17,17 @@ use stemplayer_ui::{CommandAdapter, Playhead};
 
 mod diagnostics;
 mod discovery;
+mod file_actions;
+mod now_playing;
+mod playlist_view;
 mod recovery;
 
+use playlist_view::{
+    activate_playlist_for_play, choose_sources, persist_playlist, playlist_error_snapshot,
+    present_playlist, submit_playlist_source,
+};
+
 const CACHE_LIMITS_MB: [u32; 4] = [64, 256, 1_024, 4_096];
-const COLLAPSED_WINDOW_HEIGHT: f32 = 298.0;
-const NEXT_SOURCE_LEAD_TIME: Duration = Duration::from_secs(5);
 
 pub(crate) fn wire(
     app: &AppWindow,
@@ -52,12 +57,8 @@ pub(crate) fn wire(
         Duration::ZERO,
     )));
     let gain_timer = Rc::new(Timer::default());
-    let drop_timer = Rc::new(Timer::default());
-    let dropped_paths = Rc::new(RefCell::new(Vec::new()));
     let playlist = Arc::new(Mutex::new(Playlist::default()));
-    let playlist_restore_cancelled = Arc::new(AtomicBool::new(false));
     let discovery_requests = discovery::Requests::default();
-    let collapsed_window_height = Rc::new(Cell::new(COLLAPSED_WINDOW_HEIGHT));
     let (labels, ids, selected) =
         output_device_options_from(Vec::new(), settings.selected_device.as_deref());
     if let Some(device) = ids
@@ -80,11 +81,8 @@ pub(crate) fn wire(
             .and_then(|index| i32::try_from(index).ok())
             .unwrap_or(1),
     );
-    app.set_playlist_items(playlist_model(&[]));
     app.set_playlist_index(-1);
     present(app, &controller.latest_snapshot());
-    let mut presented_waveform = controller.latest_waveform();
-    present_waveform(app, presented_waveform.as_ref());
     let weak = app.as_weak();
     let current_device_ids = Arc::clone(&device_ids);
     let selected_device = settings.selected_device.clone();
@@ -111,337 +109,18 @@ pub(crate) fn wire(
             app.set_output_device_index(selected);
         });
     });
-    if restore_playlist && !settings.playlist_sources.is_empty() {
-        let sources = settings.playlist_sources.clone();
-        let selected = settings.playlist_selected_source.clone();
-        let current_playlist = Arc::clone(&playlist);
-        let restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-        let current = Arc::clone(&controller);
-        let weak = app.as_weak();
-        std::thread::spawn(move || {
-            let restored = Playlist::restore(&sources, selected.as_deref());
-            let _ = weak.upgrade_in_event_loop(move |app| {
-                if restore_cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let (rows, index, source) = {
-                    let mut playlist = current_playlist
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *playlist = restored;
-                    let source = playlist.activate_selected();
-                    (
-                        playlist.rows(),
-                        playlist
-                            .selected()
-                            .and_then(|index| i32::try_from(index).ok())
-                            .unwrap_or(-1),
-                        source,
-                    )
-                };
-                app.set_playlist_items(playlist_model(&rows));
-                app.set_playlist_index(index);
-                if let Some(source) = source {
-                    submit_playlist_source(current.as_ref(), source, false);
-                }
-            });
-        });
-    }
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_controller = Arc::clone(&controller);
-    let current_drop_timer = Rc::clone(&drop_timer);
-    let current_dropped_paths = Rc::clone(&dropped_paths);
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-    let current_discovery_requests = discovery_requests.clone();
-    let current_collapsed_window_height = Rc::clone(&collapsed_window_height);
-    let current_settings = settings_store.clone();
-    app.window().on_winit_window_event(move |window, event| {
-        match event {
-            WindowEvent::DroppedFile(path) => {
-                current_playlist_restore_cancelled.store(true, Ordering::Release);
-                current_dropped_paths.borrow_mut().push(path.clone());
-                current_drop_timer.stop();
-                let paths = Rc::clone(&current_dropped_paths);
-                let playlist = Arc::clone(&current_playlist);
-                let weak = weak.clone();
-                let controller = Arc::clone(&current_controller);
-                let settings_store = current_settings.clone();
-                let request = current_discovery_requests.begin();
-                current_drop_timer.start(
-                    TimerMode::SingleShot,
-                    Duration::from_millis(75),
-                    move || {
-                        discovery::start(
-                            std::mem::take(&mut *paths.borrow_mut()),
-                            Arc::clone(&playlist),
-                            weak.clone(),
-                            controller.clone(),
-                            settings_store.clone(),
-                            Arc::clone(&request),
-                        );
-                    },
-                );
-            }
-            WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
-                if let Some(app) = weak.upgrade() {
-                    let _ = app.window().take_snapshot();
-                }
-                window.request_redraw();
-            }
-            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                if !window.is_maximized() {
-                    let size = size.to_logical::<f32>(window.scale_factor().into());
-                    if let Some(app) = weak.upgrade() {
-                        if app.get_playlist_expanded() {
-                            app.set_playlist_expanded_window_height(size.height);
-                        } else {
-                            current_collapsed_window_height.set(size.height);
-                        }
-                    }
-                }
-                window.request_redraw();
-            }
-            _ => {}
-        }
-        EventResult::Propagate
-    });
-
-    let weak = app.as_weak();
-    let current_collapsed_window_height = Rc::clone(&collapsed_window_height);
-    app.on_playlist_expansion_changed(move |expanded| {
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        if app.window().is_maximized() {
-            return;
-        }
-        let current = app.window().size().to_logical(app.window().scale_factor());
-        let (expanded_height, collapsed_height, target_height) = playlist_height_transition(
-            expanded,
-            current.height,
-            app.get_playlist_expanded_window_height(),
-            current_collapsed_window_height.get(),
-        );
-        app.set_playlist_expanded_window_height(expanded_height);
-        current_collapsed_window_height.set(collapsed_height);
-        let weak = app.as_weak();
-        Timer::single_shot(Duration::ZERO, move || {
-            if let Some(app) = weak.upgrade()
-                && !app.window().is_maximized()
-            {
-                app.window()
-                    .set_size(slint::LogicalSize::new(current.width, target_height));
-            }
-        });
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current = Arc::clone(&controller);
-    let current_settings = settings_store.clone();
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_open_folder(move || {
-        discovery::spawn_picker(
-            Arc::clone(&current_playlist),
-            weak.clone(),
-            Arc::clone(&current),
-            current_settings.clone(),
-            &current_playlist_restore_cancelled,
-            &current_discovery_requests,
-        );
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_select_playlist_item(move |index, control, shift| {
-        let changed = usize::try_from(index).is_ok_and(|index| {
-            current_playlist
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .select(index, control, shift)
-        });
-        if changed {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_navigate_playlist_item(move |index, control, shift| {
-        let changed = usize::try_from(index).is_ok_and(|index| {
-            current_playlist
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .navigate(index, control, shift)
-        });
-        if changed {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_context_select_playlist_item(move |index| {
-        let changed = usize::try_from(index).is_ok_and(|index| {
-            current_playlist
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .select_context(index)
-        });
-        if changed {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_select_all_playlist_items(move || {
-        current_discovery_requests.cancel();
-        current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .select_all();
-        present_playlist(&weak, &current_playlist);
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_remove_playlist_items(move || {
-        let changed = current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_selected();
-        if changed {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_reorder_playlist_item(move |from, to| {
-        let changed = usize::try_from(from)
-            .ok()
-            .zip(usize::try_from(to).ok())
-            .is_some_and(|(from, to)| {
-                current_playlist
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .move_item(from, to)
-            });
-        if changed {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current = Arc::clone(&controller);
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_activate_playlist_item(move |index| {
-        let path = usize::try_from(index).ok().and_then(|index| {
-            current_playlist
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .activate(index)
-        });
-        if let Some(path) = path {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-            submit_playlist_source(current.as_ref(), path, true);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current = Arc::clone(&controller);
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_previous_track(move || {
-        let path = current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .previous()
-            .map(|(_, path)| path);
-        if let Some(path) = path {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-            submit_playlist_source(current.as_ref(), path, true);
-        }
-    });
-
-    let weak = app.as_weak();
-    let current = Arc::clone(&controller);
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    let current_discovery_requests = discovery_requests.clone();
-    app.on_next_track(move || {
-        let path = current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .next()
-            .map(|(_, path)| path);
-        if let Some(path) = path {
-            current_discovery_requests.cancel();
-            present_playlist(&weak, &current_playlist);
-            persist_playlist(&current_settings, &current_playlist);
-            submit_playlist_source(current.as_ref(), path, true);
-        }
-    });
-
-    let current_playlist = Arc::clone(&playlist);
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-    app.on_shuffle_changed(move |enabled| {
-        current_playlist_restore_cancelled.store(true, Ordering::Release);
-        current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_shuffle(enabled);
-    });
-
-    let current_playlist = Arc::clone(&playlist);
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-    app.on_repeat_changed(move |enabled| {
-        current_playlist_restore_cancelled.store(true, Ordering::Release);
-        current_playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_repeat(enabled);
-    });
-
+    playlist_view::wire(
+        app,
+        Arc::clone(&controller),
+        Arc::clone(&playlist),
+        settings_store.clone(),
+        discovery_requests.clone(),
+    );
     let weak = app.as_weak();
     let current = Arc::clone(&controller);
     let current_settings = settings_store.clone();
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
     let current_discovery_requests = discovery_requests.clone();
     app.on_open_url(move |url| {
-        current_playlist_restore_cancelled.store(true, Ordering::Release);
         current_discovery_requests.cancel();
         submit_url(&current, &weak, &current_settings, url.as_str());
     });
@@ -449,7 +128,6 @@ pub(crate) fn wire(
     let weak = app.as_weak();
     let current = Arc::clone(&controller);
     let current_settings = settings_store.clone();
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
     let current_discovery_requests = discovery_requests.clone();
     app.on_open_recent(move |index| {
         let Some(source) = usize::try_from(index).ok().and_then(|index| {
@@ -461,7 +139,6 @@ pub(crate) fn wire(
         }) else {
             return;
         };
-        current_playlist_restore_cancelled.store(true, Ordering::Release);
         current_discovery_requests.cancel();
         if crate::recent_sources::is_url(&source) {
             submit_url(&current, &weak, &current_settings, &source);
@@ -664,264 +341,25 @@ pub(crate) fn wire(
     });
 
     let current = Arc::clone(&controller);
-    let current_playlist_restore_cancelled = Arc::clone(&playlist_restore_cancelled);
-    let current_discovery_requests = discovery_requests.clone();
     app.on_reset_player(move || {
-        current_playlist_restore_cancelled.store(true, Ordering::Release);
-        current_discovery_requests.cancel();
+        discovery_requests.cancel();
         let _ = current.submit(PlayerCommand::Unload);
     });
 
-    let weak = app.as_weak();
-    let visible_playhead = Arc::clone(&playhead);
-    let current = Arc::clone(&controller);
-    app.on_tick(move || {
-        let snapshot = current.latest_snapshot();
-        let Some(source) = snapshot.source() else {
-            return;
-        };
-        let duration = source
-            .end_frame_exclusive
-            .get()
-            .saturating_sub(source.start_frame.get());
-        if duration <= 0 {
-            return;
-        }
-        let frame = visible_playhead
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .visible_frame(epoch.elapsed());
-        if let Some(app) = weak.upgrade() {
-            app.set_seek_position(
-                ((frame.get() - source.start_frame.get()) as f32 / duration as f32).clamp(0.0, 1.0),
-            );
-        }
-    });
-
-    let subscription = controller.subscribe_source_snapshots();
-    let weak = app.as_weak();
-    let authoritative_playhead = Arc::clone(&playhead);
-    let waveform_controller = Arc::clone(&controller);
-    let current_playlist = Arc::clone(&playlist);
-    let current_settings = settings_store.clone();
-    std::thread::spawn(move || {
-        let mut previous_state = None;
-        let mut notices = recovery::Notices::default();
-        loop {
-            let evidence = receive_snapshot(&subscription, Duration::from_secs(60));
-            let snapshot = evidence.snapshot().clone();
-            if snapshot.generation() != waveform_controller.latest_snapshot().generation() {
-                continue;
-            }
-            let closed = snapshot.transport_state() == TransportState::Closed;
-            let finished = quit_on_end && snapshot.transport_state() == TransportState::Ended;
-            let (current_playlist_source, upcoming_source) = {
-                let mut playlist = current_playlist
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let active = playlist.active_source();
-                let current_playlist_source = active.as_deref().is_some_and(|path| {
-                    waveform_controller.current_source_is(path)
-                        && waveform_controller.latest_snapshot().generation()
-                            == snapshot.generation()
-                });
-                let upcoming = (current_playlist_source && should_prepare_next(&snapshot))
-                    .then(|| playlist.upcoming_source())
-                    .flatten();
-                (current_playlist_source, upcoming)
-            };
-            if let Some(source) = upcoming_source {
-                let _ = waveform_controller.prepare_source(source, snapshot.generation());
-            }
-            let notice = notices.next(evidence.source_epoch(), &snapshot);
-            let source_failed =
-                notice.is_some() && snapshot.transport_state() == TransportState::Error;
-            let ended = !quit_on_end
-                && current_playlist_source
-                && recovery::is_new_end(previous_state, &snapshot);
-            let recovered = if source_failed || ended {
-                let mut playlist = current_playlist
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if waveform_controller.latest_snapshot().generation() != snapshot.generation() {
-                    false
-                } else {
-                    let playlist_source = playlist
-                        .active_source()
-                        .as_deref()
-                        .is_some_and(|path| waveform_controller.current_source_is(path));
-                    let play = !source_failed || waveform_controller.play_requested();
-                    recovery::admit_playlist_recovery(
-                        &mut playlist,
-                        playlist_source,
-                        source_failed,
-                        play,
-                        |source, play| {
-                            waveform_controller.submit_source_recovery(&evidence, source, play)
-                        },
-                    )
-                    .unwrap_or(false)
-                }
-            } else {
-                false
-            };
-            previous_state = Some((snapshot.generation(), snapshot.transport_state()));
-            if recovered {
-                persist_playlist(&current_settings, &current_playlist);
-            }
-            let presented_playlist = Arc::clone(&current_playlist);
-            let playhead = Arc::clone(&authoritative_playhead);
-            let waveform = waveform_controller.latest_waveform();
-            let waveform_changed = match (&presented_waveform, &waveform) {
-                (Some(previous), Some(next)) => !Arc::ptr_eq(&previous.levels, &next.levels),
-                (None, None) => false,
-                _ => true,
-            };
-            if waveform_changed {
-                presented_waveform = waveform.clone();
-            }
-            if weak
-                .upgrade_in_event_loop(move |app| {
-                    playhead
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .update(&snapshot, epoch.elapsed());
-                    present(&app, &source_notice_snapshot(&snapshot));
-                    if let Some(notice) = notice {
-                        show_source_notice(&app, notice);
-                    }
-                    if waveform_changed {
-                        present_waveform(&app, waveform.as_ref());
-                    }
-                    if recovered {
-                        present_playlist(&app.as_weak(), &presented_playlist);
-                    }
-                    if finished {
-                        let _ = slint::quit_event_loop();
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-            if closed || finished {
-                break;
-            }
-        }
-    });
-
+    now_playing::listen(
+        app,
+        quit_on_end,
+        Arc::clone(&controller),
+        Arc::clone(&playlist),
+        playhead,
+        settings_store,
+        epoch,
+    );
+    // Subscribe before opening: even a very fast source can publish immediately.
+    if restore_playlist {
+        playlist_view::restore(app, &playlist, controller.as_ref(), &settings);
+    }
     controller
-}
-
-fn receive_snapshot(
-    subscription: &SourceSnapshotSubscription,
-    timeout: Duration,
-) -> SourceSnapshot {
-    loop {
-        if let Some(snapshot) = subscription.recv_timeout(timeout) {
-            return snapshot;
-        }
-    }
-}
-
-fn playlist_height_transition(
-    expanded: bool,
-    current_height: f32,
-    expanded_height: f32,
-    collapsed_height: f32,
-) -> (f32, f32, f32) {
-    if expanded {
-        (expanded_height, current_height, expanded_height)
-    } else {
-        (current_height, collapsed_height, collapsed_height)
-    }
-}
-
-fn present_waveform(app: &AppWindow, waveform: Option<&stemplayer_waveform::WaveformSnapshot>) {
-    let rows = waveform
-        .and_then(|snapshot| {
-            let start = snapshot.start_frame.get();
-            stemplayer_waveform::project_viewport(
-                snapshot,
-                start,
-                snapshot.end_frame_exclusive.get(),
-                800,
-            )
-            .ok()
-        })
-        .map(|geometry| geometry.rows)
-        .unwrap_or_else(|| std::array::from_fn(|_| Vec::new()));
-    let band_scales = [1usize, 2, 3].map(|index| {
-        rows[index]
-            .iter()
-            .map(|peak| peak.maximum.max(0.0))
-            .fold(f32::EPSILON, f32::max)
-    });
-    let colors = rows[0]
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            frequency_color(
-                rows[1]
-                    .get(index)
-                    .map_or(0.0, |peak| peak.maximum.max(0.0) / band_scales[0]),
-                rows[2]
-                    .get(index)
-                    .map_or(0.0, |peak| peak.maximum.max(0.0) / band_scales[1]),
-                rows[3]
-                    .get(index)
-                    .map_or(0.0, |peak| peak.maximum.max(0.0) / band_scales[2]),
-            )
-        })
-        .collect::<Vec<_>>();
-    let [
-        (drums_min, drums_max),
-        (bass_min, bass_max),
-        (other_min, other_max),
-        (vocals_min, vocals_max),
-    ] = rows.map(|row| {
-        let minimum = row.iter().map(|peak| peak.minimum).collect::<Vec<_>>();
-        let maximum = row.iter().map(|peak| peak.maximum).collect::<Vec<_>>();
-        (
-            ModelRc::new(VecModel::from(minimum)),
-            ModelRc::new(VecModel::from(maximum)),
-        )
-    });
-    app.set_drums_wave_min(drums_min);
-    app.set_drums_wave_max(drums_max);
-    app.set_bass_wave_min(bass_min);
-    app.set_bass_wave_max(bass_max);
-    app.set_other_wave_min(other_min);
-    app.set_other_wave_max(other_max);
-    app.set_vocals_wave_min(vocals_min);
-    app.set_vocals_wave_max(vocals_max);
-    app.set_ordinary_wave_colors(ModelRc::new(VecModel::from(colors)));
-}
-
-fn frequency_color(low: f32, mid: f32, high: f32) -> Color {
-    let low = low.max(0.0);
-    let mid = mid.max(0.0) * 1.15;
-    let high = high.max(0.0) * 1.8;
-    let total = low + mid + high;
-    if total <= f32::EPSILON {
-        return Color::from_rgb_u8(0, 120, 145);
-    }
-
-    let low_weight = (low / total).powf(1.8);
-    let mid_weight = (mid / total).powf(1.8);
-    let high_weight = (high / total).powf(1.8);
-    let weight_total = low_weight + mid_weight + high_weight;
-    let spectral_position =
-        ((((mid_weight * 0.5 + high_weight) / weight_total) - 0.5) * 1.8 + 0.5).clamp(0.0, 1.0);
-    let rgb = spectral_palette(spectral_position);
-    let energy = (total * 2.0).sqrt().clamp(0.0, 1.0);
-    let brightness = 0.72 + energy * 0.28;
-
-    Color::from_rgb_u8(
-        (rgb[0] * brightness).round() as u8,
-        (rgb[1] * brightness).round() as u8,
-        (rgb[2] * brightness).round() as u8,
-    )
 }
 
 fn source_notice(snapshot: &PlayerSnapshot) -> Option<String> {
@@ -966,53 +404,6 @@ fn show_source_notice(app: &AppWindow, notice: String) {
             app.set_skip_notice("".into());
         }
     });
-}
-
-fn spectral_palette(position: f32) -> [f32; 3] {
-    if position < 0.22 {
-        mix_color([255.0, 72.0, 47.0], [255.0, 45.0, 130.0], position / 0.22)
-    } else if position < 0.48 {
-        mix_color(
-            [255.0, 45.0, 130.0],
-            [185.0, 70.0, 255.0],
-            (position - 0.22) / 0.26,
-        )
-    } else if position < 0.72 {
-        mix_color(
-            [185.0, 70.0, 255.0],
-            [57.0, 125.0, 255.0],
-            (position - 0.48) / 0.24,
-        )
-    } else {
-        mix_color(
-            [57.0, 125.0, 255.0],
-            [0.0, 205.0, 255.0],
-            (position - 0.72) / 0.28,
-        )
-    }
-}
-
-fn mix_color(start: [f32; 3], end: [f32; 3], position: f32) -> [f32; 3] {
-    [
-        start[0] + (end[0] - start[0]) * position,
-        start[1] + (end[1] - start[1]) * position,
-        start[2] + (end[2] - start[2]) * position,
-    ]
-}
-
-fn should_prepare_next(snapshot: &PlayerSnapshot) -> bool {
-    if snapshot.transport_state() != TransportState::Playing {
-        return false;
-    }
-    let (Some(source), Some(position)) = (snapshot.source(), snapshot.position()) else {
-        return false;
-    };
-    let lead_frames = i64::from(source.sample_rate.get()) * NEXT_SOURCE_LEAD_TIME.as_secs() as i64;
-    source
-        .end_frame_exclusive
-        .get()
-        .saturating_sub(position.absolute_frame().get())
-        <= lead_frames
 }
 
 fn present(app: &AppWindow, snapshot: &stemplayer_domain::PlayerSnapshot) {
@@ -1113,31 +504,6 @@ fn submit_source(
     }
 }
 
-fn playlist_error_snapshot(
-    snapshot: stemplayer_domain::PlayerSnapshot,
-    error: PlayerError,
-) -> stemplayer_domain::PlayerSnapshot {
-    let mut details = snapshot.details().clone();
-    details.error = Some(error);
-    snapshot.with_details(details)
-}
-
-fn submit_playlist_source(controller: &dyn PlayerController, path: std::path::PathBuf, play: bool) {
-    let Some(value) = path.to_str() else {
-        return;
-    };
-    let Ok(locator) = BoundedText::new(value) else {
-        return;
-    };
-    if controller
-        .submit(PlayerCommand::Open(SourceLocator::LocalPath(locator)))
-        .is_ok()
-        && play
-    {
-        let _ = controller.submit(PlayerCommand::Play);
-    }
-}
-
 fn submit_url(
     controller: &StudioController,
     window: &slint::Weak<AppWindow>,
@@ -1170,14 +536,6 @@ fn submit_url(
     }
 }
 
-fn persist_playlist(settings: &SettingsStore, playlist: &Arc<Mutex<Playlist>>) {
-    let playlist = playlist
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = settings
-        .update(|settings| settings.with_playlist(playlist.sources(), playlist.selected_source()));
-}
-
 fn recent_source_model(sources: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         sources
@@ -1187,94 +545,8 @@ fn recent_source_model(sources: &[String]) -> ModelRc<SharedString> {
     ))
 }
 
-fn present_playlist(window: &slint::Weak<AppWindow>, playlist: &Arc<Mutex<Playlist>>) {
-    let (rows, selected) = {
-        let playlist = playlist
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            playlist.rows(),
-            playlist
-                .selected()
-                .and_then(|index| i32::try_from(index).ok())
-                .unwrap_or(-1),
-        )
-    };
-    if let Some(app) = window.upgrade() {
-        let model = app.get_playlist_items();
-        if model.row_count() == rows.len() {
-            for (index, (label, selected)) in rows.iter().enumerate() {
-                model.set_row_data(
-                    index,
-                    PlaylistRow {
-                        label: label.into(),
-                        selected: *selected,
-                    },
-                );
-            }
-        } else {
-            app.set_playlist_items(playlist_model(&rows));
-        }
-        app.set_playlist_index(selected);
-    }
-}
-
-fn activate_playlist_for_play(
-    window: &slint::Weak<AppWindow>,
-    playlist: &Arc<Mutex<Playlist>>,
-    snapshot: &PlayerSnapshot,
-) -> Option<std::path::PathBuf> {
-    let source_failed = snapshot.transport_state() == TransportState::Error
-        && snapshot.details().error.as_ref().is_some_and(|error| {
-            matches!(error.severity, Severity::Error | Severity::Fatal)
-                && matches!(
-                    error.category,
-                    ErrorCategory::Source | ErrorCategory::Timeline | ErrorCategory::Network
-                )
-        });
-    let source_loaded = !source_failed
-        && (snapshot.source().is_some()
-            || snapshot.transport_state() == TransportState::Inspecting);
-    let source = playlist
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .activate_for_play(source_loaded);
-    if source.is_some() {
-        present_playlist(window, playlist);
-    }
-    source
-}
-
-fn playlist_model(items: &[(String, bool)]) -> ModelRc<PlaylistRow> {
-    ModelRc::new(VecModel::from(
-        items
-            .iter()
-            .map(|(label, selected)| PlaylistRow {
-                label: label.into(),
-                selected: *selected,
-            })
-            .collect::<Vec<_>>(),
-    ))
-}
-
 fn recent_source_label(value: &str) -> SharedString {
     crate::recent_sources::label(value).into()
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn choose_sources() -> Option<Vec<std::path::PathBuf>> {
-    rfd::FileDialog::new()
-        .set_title("Open stem files")
-        .add_filter(
-            "Audio and stem sources",
-            &["m4a", "mp4", "mp3", "flac", "ogg", "oga", "json", "wav"],
-        )
-        .pick_files()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn choose_sources() -> Option<Vec<std::path::PathBuf>> {
-    std::env::var_os("STEMPLAYER_SOURCE").map(|path| vec![path.into()])
 }
 
 #[cfg(test)]
@@ -1283,30 +555,6 @@ mod regression_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn playlist_height_transition_remembers_both_sizes() {
-        assert_eq!(
-            playlist_height_transition(false, 900.0, 620.0, 298.0),
-            (900.0, 298.0, 298.0)
-        );
-        assert_eq!(
-            playlist_height_transition(true, 310.0, 900.0, 298.0),
-            (900.0, 310.0, 900.0)
-        );
-    }
-
-    #[test]
-    fn frequency_color_uses_spectral_anchors() {
-        let bass = frequency_color(1.0, 0.0, 0.0).to_argb_u8();
-        assert_eq!((bass.red, bass.green, bass.blue), (255, 72, 47));
-
-        let high = frequency_color(0.0, 0.0, 1.0).to_argb_u8();
-        assert_eq!((high.red, high.green, high.blue), (0, 205, 255));
-
-        let quiet = frequency_color(0.0, 0.0, 0.0).to_argb_u8();
-        assert_eq!((quiet.red, quiet.green, quiet.blue), (0, 120, 145));
-    }
 
     #[test]
     fn missing_and_legacy_saved_outputs_never_select_system_default() {
@@ -1452,60 +700,5 @@ mod tests {
             "track.stem.m4a (set)"
         );
         assert!(recent_source_label(&format!("C:\\{}", "a".repeat(200))).len() <= 96);
-    }
-
-    #[test]
-    fn next_source_preparation_starts_only_in_the_last_five_playing_seconds() {
-        let source = stemplayer_domain::SourceMetadata {
-            display_name: stemplayer_domain::DisplayName::truncated("track.wav"),
-            kind: stemplayer_domain::SourceKind::LocalAudioFile,
-            has_master: false,
-            sample_rate: stemplayer_domain::SampleRate::new(48_000).unwrap(),
-            channel_count: stemplayer_domain::ChannelCount::new(2).unwrap(),
-            start_frame: SourceFrame::new(0),
-            end_frame_exclusive: SourceFrame::new(480_000),
-        };
-        let snapshot = |state, frame| {
-            PlayerSnapshot::new(
-                state,
-                stemplayer_domain::GenerationId::INITIAL,
-                Some(stemplayer_domain::PlaybackPosition::new(
-                    SourceFrame::new(frame),
-                    stemplayer_domain::Microseconds::new(0),
-                )),
-                Some(source.clone()),
-                vec![],
-            )
-            .unwrap()
-        };
-
-        assert!(!should_prepare_next(&snapshot(
-            TransportState::Playing,
-            239_999
-        )));
-        assert!(should_prepare_next(&snapshot(
-            TransportState::Playing,
-            240_000
-        )));
-        assert!(!should_prepare_next(&snapshot(
-            TransportState::Paused,
-            240_000
-        )));
-    }
-
-    #[test]
-    fn snapshot_listener_survives_idle_timeouts() {
-        let controller = StudioController::new();
-        let subscription = controller.subscribe_source_snapshots();
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            controller.shutdown_and_join();
-        });
-        let snapshot = receive_snapshot(&subscription, Duration::from_millis(1));
-        sender.join().unwrap();
-        assert_eq!(
-            snapshot.snapshot().transport_state(),
-            TransportState::Closed
-        );
     }
 }

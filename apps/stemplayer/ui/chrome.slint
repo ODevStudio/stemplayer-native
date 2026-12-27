@@ -1,4 +1,4 @@
-import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, Palette, ScrollView } from "std-widgets.slint";
 
 export component IconButton inherits Rectangle {
     in property <string> glyph;
@@ -41,13 +41,23 @@ export component IconButton inherits Rectangle {
 export struct PlaylistRow {
     label: string,
     selected: bool,
+    queue-position: int,
 }
+
+export enum PlaylistAction { play-next, enqueue, unqueue, reveal, properties, save }
 
 export component PlaylistPanel inherits Rectangle {
     in property <[PlaylistRow]> items;
     in property <string> current-track;
     in-out property <int> selected-index: 0;
     in-out property <bool> expanded: true;
+    in-out property <bool> finding: false;
+    in property <int> active-index: -1;
+    in property <bool> has-queued-selection;
+    in property <bool> busy;
+    callback command(PlaylistAction);
+    callback selected-paths() -> string;
+    callback find-track(string, int) -> bool;
     callback selected(int, bool, bool);
     callback navigated(int, bool, bool);
     callback context-selected(int);
@@ -67,8 +77,29 @@ export component PlaylistPanel inherits Rectangle {
     accessible-label: "Track list";
     private property <int> drag-source: -1;
     private property <int> drag-target: -1;
-    private property <length> context-popup-x: 0px;
-    private property <length> context-popup-y: 0px;
+    private property <int> context-index: -1;
+    changed selected-index => {
+        if root.context-index != root.selected-index { track-menu.close(); }
+    }
+    changed expanded => {
+        if !root.expanded { root.finding = false; }
+    }
+    function show-menu(index: int, pos: Point) {
+        if index < 0 || index >= root.items.length { return; }
+        root.context-index = index;
+        root.context-selected(index);
+        track-menu.show(pos);
+    }
+    function copy-paths() {
+        let paths = root.selected-paths();
+        if paths != "" {
+            clipboard.text = paths;
+            clipboard.select-all();
+            clipboard.copy();
+            clipboard.text = "";
+        }
+    }
+    clipboard := TextInput { visible: false; single-line: false; read-only: true; }
 
     IconButton {
         x: 2px;
@@ -79,11 +110,11 @@ export component PlaylistPanel inherits Rectangle {
         label: root.expanded ? "Collapse track list" : "Expand track list";
         clicked => { root.expanded = !root.expanded; }
     }
-    Text {
+    if !root.finding: Text {
         x: 38px;
         y: 1px;
         z: 2;
-        width: parent.width - 44px;
+        width: max(0px, parent.width - 112px);
         height: 32px;
         text: root.current-track;
         color: Palette.foreground;
@@ -91,6 +122,77 @@ export component PlaylistPanel inherits Rectangle {
         font-weight: 600;
         vertical-alignment: center;
         overflow: elide;
+    }
+    if !root.finding: IconButton {
+        x: parent.width - 69px;
+        y: 1px;
+        width: 31px;
+        height: 30px;
+        glyph: "\u{E721}";
+        label: "Find in playlist";
+        clicked => { root.expanded = true; root.finding = true; }
+    }
+    if !root.finding: IconButton {
+        x: parent.width - 35px;
+        y: 1px;
+        width: 31px;
+        height: 30px;
+        glyph: "\u{E74E}";
+        label: "Save playlist";
+        enabled: !root.busy;
+        clicked => { root.command(PlaylistAction.save); }
+    }
+    if root.finding: search-panel := FocusScope {
+        x: 37px;
+        y: 1px;
+        width: parent.width - 40px;
+        height: 32px;
+        private property <bool> matched: true;
+        function search(step: int) {
+            self.matched = query.text == "" || root.find-track(query.text, step);
+        }
+        KeyBinding { keys: @keys(Escape); activated => { root.finding = false; } }
+        KeyBinding { keys: @keys(DownArrow); activated => { search-panel.search(1); } }
+        KeyBinding { keys: @keys(UpArrow); activated => { search-panel.search(-1); } }
+        query := LineEdit {
+            x: 0px;
+            height: parent.height;
+            width: parent.width - (search-panel.matched ? 104px : 198px);
+            placeholder-text: "Find in playlist";
+            accessible-label: "Find in playlist";
+            init => { self.focus(); }
+            edited => { parent.search(0); }
+            accepted => { parent.search(1); }
+        }
+        if !search-panel.matched: Text {
+            x: query.width + 5px;
+            width: 84px;
+            height: parent.height;
+            text: "No matches";
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+        IconButton {
+            x: parent.width - 99px;
+            width: 31px;
+            label: "Previous match";
+            glyph: "\u{E70E}";
+            clicked => { parent.search(-1); query.focus(); }
+        }
+        IconButton {
+            x: parent.width - 65px;
+            width: 31px;
+            label: "Next match";
+            glyph: "\u{E70D}";
+            clicked => { parent.search(1); query.focus(); }
+        }
+        IconButton {
+            x: parent.width - 31px;
+            width: 31px;
+            label: "Close search";
+            glyph: "\u{E711}";
+            clicked => { root.finding = false; }
+        }
     }
     if root.expanded: list-focus := FocusScope {
         x: 2px;
@@ -101,6 +203,8 @@ export component PlaylistPanel inherits Rectangle {
         accessible-label: "Tracks";
         accessible-item-count: root.items.length;
         accessible-delegate-focus: root.selected-index;
+        private property <bool> finding: root.finding;
+        changed finding => { if !self.finding { self.focus(); } }
         key-pressed(event) => {
             if root.items.length == 0 {
                 return reject;
@@ -120,7 +224,18 @@ export component PlaylistPanel inherits Rectangle {
             }
         }
         KeyBinding { keys: @keys(Control + A); activated => { root.select-all(); } }
+        KeyBinding { keys: @keys(Escape); enabled: root.finding; activated => { root.finding = false; } }
         KeyBinding { keys: @keys(Delete); activated => { root.remove-selected(); } }
+        KeyBinding { keys: @keys(Control + C); activated => { root.copy-paths(); } }
+        KeyBinding { keys: @keys(Alt + Return); enabled: root.selected-index >= 0 && !root.busy; activated => { root.command(PlaylistAction.properties); } }
+        function context-menu() {
+            root.show-menu(root.selected-index, {
+                x: 18px,
+                y: min(root.height - 2px, max(34px, list-rows.absolute-position.y - root.absolute-position.y + root.selected-index * 28px + 22px))
+            });
+        }
+        KeyBinding { keys: @keys(Shift + F10); activated => { list-focus.context-menu(); } }
+        KeyBinding { keys: @keys(Menu); activated => { list-focus.context-menu(); } }
         KeyBinding { keys: @keys(Return); activated => { if root.selected-index >= 0 { root.activated(root.selected-index); } } }
         ScrollView {
             private property <int> selected-row: root.selected-index;
@@ -151,7 +266,8 @@ export component PlaylistPanel inherits Rectangle {
                     border-color: index == root.drag-target && root.drag-target != root.drag-source ? Palette.accent-background : transparent;
                     border-width: index == root.drag-target && root.drag-target != root.drag-source ? 1px : 0px;
                     accessible-role: list-item;
-                    accessible-label: item.label;
+                    accessible-label: item.label + (root.active-index == index ? ", current track" : "")
+                        + (item.queue-position > 0 ? ", queued \{item.queue-position}" : "");
                     accessible-item-selectable: true;
                     accessible-item-selected: item.selected;
                     accessible-item-index: index;
@@ -167,12 +283,29 @@ export component PlaylistPanel inherits Rectangle {
                     }
                     Text {
                         x: 8px;
-                        width: parent.width - 16px;
+                        width: parent.width - (item.queue-position > 0 ? 68px : 16px);
                         height: parent.height;
                         text: item.label;
+                        font-weight: root.active-index == index ? 700 : 400;
                         color: item.selected ? Palette.selection-foreground : Palette.foreground;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                    if root.active-index == index: Rectangle {
+                        x: 0px;
+                        width: 3px;
+                        y: 4px;
+                        height: parent.height - 8px;
+                        background: item.selected ? Palette.selection-foreground : Palette.accent-background;
+                    }
+                    if item.queue-position > 0: Text {
+                        x: parent.width - 54px;
+                        width: 46px;
+                        height: parent.height;
+                        text: "#\{item.queue-position}";
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        color: item.selected ? Palette.selection-foreground : Palette.foreground;
                     }
                     row-area := TouchArea {
                         double-clicked => {
@@ -199,16 +332,10 @@ export component PlaylistPanel inherits Rectangle {
                                 root.drag-target = -1;
                             } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
                                 list-focus.focus();
-                                root.context-popup-x = min(
-                                    row-area.absolute-position.x + row-area.mouse-x - root.absolute-position.x,
-                                    root.width - 120px,
-                                );
-                                root.context-popup-y = min(
-                                    row-area.absolute-position.y + row-area.mouse-y - root.absolute-position.y,
-                                    root.height - 36px,
-                                );
-                                root.context-selected(index);
-                                remove-popup.show();
+                                root.show-menu(index, {
+                                    x: row-area.absolute-position.x + row-area.mouse-x - root.absolute-position.x,
+                                    y: row-area.absolute-position.y + row-area.mouse-y - root.absolute-position.y,
+                                });
                             } else if event.kind == PointerEventKind.cancel {
                                 root.drag-source = -1;
                                 root.drag-target = -1;
@@ -220,35 +347,24 @@ export component PlaylistPanel inherits Rectangle {
         }
     }
 
-    remove-popup := PopupWindow {
-        x: root.context-popup-x;
-        y: root.context-popup-y;
-        width: 120px;
-        height: 36px;
-
-        Rectangle {
-            width: parent.width;
-            height: parent.height;
-            background: Palette.alternate-background;
-            border-color: Palette.border;
-            border-width: 1px;
-            border-radius: 3px;
-
-            popup-focus := FocusScope {
-                width: parent.width;
-                height: parent.height;
-                KeyBinding { keys: @keys(Escape); activated => { remove-popup.close(); } }
-
-                Button {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "Remove";
-                    clicked => {
-                        remove-popup.close();
-                        root.remove-selected();
-                    }
-                }
+    track-menu := ContextMenuArea {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        Menu {
+            MenuItem { title: "Play"; activated => { root.activated(root.context-index); } }
+            MenuItem { title: "Play next"; activated => { root.command(PlaylistAction.play-next); } }
+            MenuItem {
+                title: root.has-queued-selection ? "Remove from queue" : "Add to playback queue";
+                activated => { root.command(root.has-queued-selection ? PlaylistAction.unqueue : PlaylistAction.enqueue); }
             }
+            MenuSeparator {}
+            MenuItem { title: "Open containing folder"; enabled: !root.busy; activated => { root.command(PlaylistAction.reveal); } }
+            MenuItem { title: "Copy file path"; activated => { root.copy-paths(); } }
+            MenuSeparator {}
+            MenuItem { title: "Remove from playlist"; activated => { root.remove-selected(); } }
+            MenuItem { title: "Properties"; enabled: !root.busy; activated => { root.command(PlaylistAction.properties); } }
         }
     }
 }
