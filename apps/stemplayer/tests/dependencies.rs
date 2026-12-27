@@ -61,14 +61,19 @@ fn windows_product_excludes_retired_linux_dbus_packages() {
     )
     .last()
     .unwrap();
-    let retired: Vec<_> = packages
+    let dbus_packages: Vec<_> = packages
         .iter()
         .filter(|package| reachable.contains(package["id"].as_str().unwrap()))
         .filter_map(|package| package["name"].as_str())
-        .filter(|name| matches!(*name, "zbus_names" | "zvariant" | "zvariant_derive"))
+        .filter(|name| {
+            matches!(
+                *name,
+                "zbus" | "zbus_names" | "zvariant" | "zvariant_derive"
+            )
+        })
         .collect();
     assert!(
-        retired.is_empty(),
-        "Retired D-Bus packages entered the Windows product graph: {retired:?}"
+        dbus_packages.is_empty(),
+        "Linux D-Bus packages entered the Windows product graph: {dbus_packages:?}"
     );
 }

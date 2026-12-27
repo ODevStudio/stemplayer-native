@@ -1,6 +1,7 @@
 use super::*;
 use crate::media::{Mp4SeekGuard, ProbedFile, check_cancelled, probe_file};
 use crate::presentation::track_timeline;
+use symphonia::core::formats::well_known::FORMAT_ID_OGG;
 
 pub fn inspect_audio_file(path: &Path) -> Result<CompressedTrackInfo, PlayerError> {
     inspect_audio_file_cancelled(path, &AtomicBool::new(false))
@@ -85,6 +86,16 @@ pub(super) fn inspected_track(
         identity: Some(probed.access.identity.clone()),
         ..validate_parameters(track.id, track.num_frames, parameters, ordinary)?
     };
+    if info.codec == CompressedCodec::Opus
+        && (probed.format.format_info().format != FORMAT_ID_OGG
+            || track.start_ts.get() != 0
+            || track.delay.unwrap_or_default() != u32::from(info.pre_skip))
+    {
+        return Err(PlayerError::new(
+            ErrorCode::CodecUnsupported,
+            "Unsupported Ogg Opus timeline",
+        ));
+    }
     if let Some(structure) = &probed.structure {
         let descriptor = structure
             .tracks

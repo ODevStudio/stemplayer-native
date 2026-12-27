@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_media::{LocalMedia, classify};
 
 pub(super) fn open_local_session(
     path: &Path,
@@ -11,39 +12,28 @@ pub(super) fn open_local_session(
             "Source operation was cancelled",
         ));
     }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "mp4" => PlaybackSession::open_compressed(path, generation, cancelled),
-        "m4a" => match PlaybackSession::open_compressed(path, generation, cancelled) {
-            Err(error) if error.code != ErrorCode::BundleAborted => {
-                PlaybackSession::open_audio_cancelled(path, generation, cancelled)
+    match classify(path) {
+        Some(LocalMedia::StemMp4) => PlaybackSession::open_compressed(path, generation, cancelled),
+        Some(LocalMedia::M4a) => {
+            match PlaybackSession::open_compressed(path, generation, cancelled) {
+                Err(error) if error.code != ErrorCode::BundleAborted => {
+                    PlaybackSession::open_audio_cancelled(path, generation, cancelled)
+                }
+                result => result,
             }
-            result => result,
-        },
-        "mp3" | "flac" | "ogg" | "oga" => {
+        }
+        Some(LocalMedia::Audio) => {
             PlaybackSession::open_audio_cancelled(path, generation, cancelled)
         }
-        "wav" if !role_suffixed_wav(path) => {
-            PlaybackSession::open_audio_cancelled(path, generation, cancelled)
-        }
-        "json" | "wav" if path.is_file() => {
-            let group = stemplayer_platform::select_local_source(path)?;
-            let bundle = StudioBundle::inspect(group, false, cancelled)?;
-            PlaybackSession::new(bundle, generation)
-        }
-        _ if path.is_dir() => {
-            let group = stemplayer_platform::select_local_source(path)?;
-            let bundle = StudioBundle::inspect(group, false, cancelled)?;
-            PlaybackSession::new(bundle, generation)
-        }
-        _ => Err(PlayerError::new(
+        None if !path.is_dir() => Err(PlayerError::new(
             ErrorCode::CodecUnsupported,
             "Selected file is not a supported audio or stem source",
         )),
+        Some(LocalMedia::Manifest | LocalMedia::StemWav) | None => {
+            let group = stemplayer_platform::select_local_source(path)?;
+            let bundle = StudioBundle::inspect(group, false, cancelled)?;
+            PlaybackSession::new(bundle, generation)
+        }
     }
 }
 
@@ -58,17 +48,6 @@ pub(super) fn waveform_fingerprint(
     SourceFingerprint::from_evidence(&evidence)
 }
 
-fn role_suffixed_wav(path: &std::path::Path) -> bool {
-    path.file_stem()
-        .and_then(|value| value.to_str())
-        .and_then(|value| value.rsplit('.').next())
-        .is_some_and(|role| {
-            ["drums", "bass", "other", "vocals", "master"]
-                .iter()
-                .any(|candidate| role.eq_ignore_ascii_case(candidate))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,15 +60,27 @@ mod tests {
             if rendered > 0 {
                 return rendered;
             }
-            assert!(Instant::now() < deadline, "Vorbis decoder stalled");
+            assert!(Instant::now() < deadline, "Audio decoder stalled");
             thread::yield_now();
         }
     }
 
     #[test]
     fn ogg_vorbis_waveform_playback_and_seeks_agree_through_the_last_frame() {
+        check_playback("stereo.ogg", false);
+    }
+
+    #[test]
+    fn aiff_and_opus_analyze_play_and_seek_through_the_last_audible_frame() {
+        assert_eq!(check_playback("mono.aiff", false), 4410);
+        assert_eq!(check_playback("mono.oga", true), 12_000);
+        assert_eq!(check_playback("stereo.opus", true), 130_080);
+    }
+
+    fn check_playback(name: &str, opus: bool) -> i64 {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/stemplayer-decode/tests/fixtures/stereo.ogg");
+            .join("../../crates/stemplayer-decode/tests/fixtures")
+            .join(name);
         let (controller, _) = harness();
         let mut state = WorkerState::new(None, false);
         state
@@ -122,8 +113,18 @@ mod tests {
         for start in [decoded.len() / 2, 256, decoded.len() - 128] {
             engine.seek(SourceFrame::new(start as i64)).unwrap();
             assert_eq!(render(engine, &mut block[..128]), 128);
-            assert_eq!(&block[..128], &decoded[start..start + 128]);
+            let reference = &decoded[start..start + 128];
+            if opus {
+                // A predictive decoder starting from bounded preroll may differ slightly.
+                for (actual, expected) in block.iter().zip(reference) {
+                    assert!((actual.left - expected.left).abs() < 0.04);
+                    assert!((actual.right - expected.right).abs() < 0.04);
+                }
+            } else {
+                assert_eq!(&block[..128], reference);
+            }
         }
         assert!(engine.finish_if_output_drained(0).unwrap());
+        end.get()
     }
 }

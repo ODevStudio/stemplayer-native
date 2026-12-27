@@ -44,6 +44,7 @@ pub(super) fn is_new_end(
         && previous != Some((snapshot.generation(), TransportState::Ended))
 }
 
+// Return true only if a playlist change needs to be presented and persisted.
 pub(super) fn admit_playlist_recovery(
     playlist: &mut Playlist,
     playlist_source: bool,
@@ -51,37 +52,34 @@ pub(super) fn admit_playlist_recovery(
     play: bool,
     admit: impl FnOnce(Option<SourceLocator>, bool) -> Result<bool, PlayerError>,
 ) -> Result<bool, PlayerError> {
-    let mut candidate = playlist.clone();
-    let next = if playlist_source {
-        if source_failed {
+    // An idle open (including startup) must not probe the rest of the
+    // playlist or consume the queue when its file is unavailable.
+    if playlist_source && (!source_failed || play) {
+        let mut candidate = playlist.clone();
+        let next = if source_failed {
             candidate.next_after_error()
         } else {
             candidate.next()
-        }
-    } else {
-        None
-    };
-    if next.is_none() && !source_failed {
-        return Ok(false);
-    }
-    let source = next
-        .as_ref()
-        .map(|(_, path)| {
+        };
+        if let Some((_, path)) = next {
             let path = path.to_str().ok_or_else(|| {
                 PlayerError::new(
                     ErrorCode::ManifestPathUnsafe,
                     "Source path is not valid Unicode",
                 )
             })?;
-            BoundedText::new(path).map(SourceLocator::LocalPath)
-        })
-        .transpose()?;
-    let play = play && source.is_some();
-    if !admit(source, play)? {
-        return Ok(false);
+            let source = SourceLocator::LocalPath(BoundedText::new(path)?);
+            let admitted = admit(Some(source), play)?;
+            if admitted {
+                *playlist = candidate;
+            }
+            return Ok(admitted);
+        }
     }
-    *playlist = candidate;
-    Ok(true)
+    if source_failed {
+        admit(None, false)?;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -216,40 +214,85 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_transition_does_not_consume_the_playback_queue() {
+        let mut list = playlist();
+        list.select(2, false, false);
+        list.queue_selected(true);
+        for admit in [false, true] {
+            let committed =
+                admit_playlist_recovery(&mut list, true, false, true, |source, play| {
+                    assert!(play);
+                    assert_eq!(
+                        source,
+                        Some(SourceLocator::LocalPath(
+                            BoundedText::new("track-2.mp3").unwrap()
+                        ))
+                    );
+                    Ok(admit)
+                })
+                .unwrap();
+            assert_eq!(committed, admit);
+            assert_eq!(list.row_states().nth(2).unwrap().2, i32::from(!admit));
+        }
+        assert_eq!(list.active(), Some(2));
+    }
+
+    #[test]
+    fn failed_idle_open_never_probes_another_track_or_changes_the_selection() {
+        let mut list = playlist();
+        list.select(2, false, false);
+        list.queue_selected(true);
+        let rows = list.rows();
+        let active = list.active();
+        let mut unloaded = false;
+        assert!(
+            !admit_playlist_recovery(&mut list, true, true, false, |source, play| {
+                assert_eq!(source, None);
+                assert!(!play);
+                unloaded = true;
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert!(unloaded);
+        assert_eq!(list.rows(), rows);
+        assert_eq!(list.active(), active);
+        assert_eq!(list.row_states().nth(2).unwrap().2, 1);
+    }
+
+    #[test]
     fn successful_recovery_commits_selection_and_associated_play_together() {
-        for source_failed in [false, true] {
-            for play in [false, true] {
-                let mut playlist = playlist();
-                assert!(
-                    admit_playlist_recovery(
-                        &mut playlist,
-                        true,
-                        source_failed,
-                        play,
-                        |source, admitted_play| {
-                            assert_eq!(
-                                source,
-                                Some(SourceLocator::LocalPath(
-                                    BoundedText::new("track-1.mp3").unwrap()
-                                ))
-                            );
-                            assert_eq!(admitted_play, play);
-                            Ok(true)
-                        },
-                    )
-                    .unwrap()
-                );
-                assert_eq!(playlist.selected(), Some(1));
-                assert_eq!(playlist.active_source(), Some("track-1.mp3".into()));
-                assert_eq!(
-                    playlist
-                        .rows()
-                        .iter()
-                        .map(|(_, selected)| *selected)
-                        .collect::<Vec<_>>(),
-                    [false, true, false]
-                );
-            }
+        for (source_failed, play) in [(false, false), (false, true), (true, true)] {
+            let mut playlist = playlist();
+            assert!(
+                admit_playlist_recovery(
+                    &mut playlist,
+                    true,
+                    source_failed,
+                    play,
+                    |source, admitted_play| {
+                        assert_eq!(
+                            source,
+                            Some(SourceLocator::LocalPath(
+                                BoundedText::new("track-1.mp3").unwrap()
+                            ))
+                        );
+                        assert_eq!(admitted_play, play);
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+            );
+            assert_eq!(playlist.selected(), Some(1));
+            assert_eq!(playlist.active_source(), Some("track-1.mp3".into()));
+            assert_eq!(
+                playlist
+                    .rows()
+                    .iter()
+                    .map(|(_, selected)| *selected)
+                    .collect::<Vec<_>>(),
+                [false, true, false]
+            );
         }
     }
 
@@ -264,14 +307,17 @@ mod tests {
             .unwrap()
         );
         let rows = playlist.rows();
+        let mut unloaded = false;
         assert!(
-            admit_playlist_recovery(&mut playlist, false, true, true, |source, play| {
+            !admit_playlist_recovery(&mut playlist, false, true, true, |source, play| {
                 assert_eq!(source, None);
                 assert!(!play);
+                unloaded = true;
                 Ok(true)
             })
             .unwrap()
         );
+        assert!(unloaded);
         assert_eq!(playlist.rows(), rows);
         assert_eq!(playlist.active_source(), Some("track-2.mp3".into()));
     }

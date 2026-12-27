@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod aiff;
 mod compressed;
 mod media;
 mod presentation;

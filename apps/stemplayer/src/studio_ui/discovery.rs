@@ -35,10 +35,8 @@ pub(super) fn spawn_picker(
     window: slint::Weak<AppWindow>,
     controller: Arc<StudioController>,
     settings_store: SettingsStore,
-    restore_cancelled: &AtomicBool,
     requests: &Requests,
 ) {
-    restore_cancelled.store(true, Ordering::Release);
     let request = requests.begin();
     let Some(paths) = choose_sources() else {
         return;

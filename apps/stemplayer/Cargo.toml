@@ -44,6 +44,9 @@ rfd.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { workspace = true, features = ["xdg-portal", "async-std"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "=5.18.0", default-features = false, features = ["async-io"] }
+
 [build-dependencies]
 slint-build.workspace = true
 

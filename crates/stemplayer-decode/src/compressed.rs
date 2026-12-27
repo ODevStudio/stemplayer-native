@@ -12,7 +12,7 @@ use stemplayer_format::{
 use stemplayer_timeline::{Mp4TrackTimeline, common_mp4_range};
 use symphonia::core::codecs::audio::well_known::profiles::CODEC_PROFILE_AAC_LC;
 use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_PCM_F32LE,
+    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_PCM_F32LE,
     CODEC_ID_PCM_F64LE, CODEC_ID_PCM_S8, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24LE,
     CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8, CODEC_ID_VORBIS,
 };
@@ -38,6 +38,9 @@ const MAX_ENCODED_PACKET_BYTES: usize = stemplayer_format::MAX_MP4_PACKET_BYTES 
 const MAX_DECODED_PACKET_FRAMES: u64 = 16_384;
 const MAX_CODEC_CONFIG_BYTES: usize = 64 * 1024;
 const AAC_SEEK_PREROLL_FRAMES: i64 = 2_048;
+// Low-bitrate voice mode needs longer than the 80 ms RFC 7845 minimum to
+// converge on sustained tones. Only non-contiguous reads pay for this preroll.
+const OPUS_SEEK_PREROLL_FRAMES: i64 = 48_000 * 480 / 1_000;
 const MP3_TERMINAL_PADDING_FRAMES: i64 = 1_152;
 const MAX_CONSECUTIVE_MP3_CONCEALMENT_SECONDS: u64 = 2;
 
@@ -74,6 +77,7 @@ pub enum CompressedCodec {
     Alac,
     Flac,
     Mp3,
+    Opus,
     Pcm,
     Vorbis,
 }
@@ -92,6 +96,8 @@ pub struct CompressedTrackInfo {
     identity: Option<FileIdentity>,
     #[serde(skip)]
     media_frames: Option<u64>,
+    #[serde(skip)]
+    pre_skip: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,9 +219,21 @@ impl CompressedTrackDecoder {
             .and_then(|value| value.audio())
             .cloned()
             .ok_or_else(|| codec_error("Audio track has no codec configuration"))?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&parameters, &AudioDecoderOptions::default())
-            .map_err(|_| codec_error("Audio track decoder cannot be created"))?;
+        let options = AudioDecoderOptions::default();
+        let decoder: Box<dyn AudioDecoder> = if info.codec == CompressedCodec::Opus {
+            Box::new(
+                symphonia_opus::OpusDecoder::try_new(&parameters, &options).map_err(|_| {
+                    PlayerError::new(
+                        ErrorCode::CodecConfigInvalid,
+                        "Opus decoder cannot be created",
+                    )
+                })?,
+            )
+        } else {
+            symphonia::default::get_codecs()
+                .make_audio_decoder(&parameters, &options)
+                .map_err(|_| codec_error("Audio track decoder cannot be created"))?
+        };
         let seek_guard = probed
             .structure
             .as_ref()
@@ -349,7 +367,23 @@ impl CompressedTrackDecoder {
                 diagnostics: CompressedDecodeDiagnostics::default(),
             });
         }
-        let target = i64::try_from(start_frame).map_err(|_| {
+        let media_start = if self.info.codec == CompressedCodec::Opus {
+            if self
+                .info
+                .declared_frames
+                .is_none_or(|len| len.saturating_sub(start_frame) < u64::from(requested_frames))
+            {
+                return Err(PlayerError::new(
+                    ErrorCode::PresentationRangeInvalid,
+                    "Opus decode range exceeds its timeline",
+                ));
+            }
+            // declared_frames excludes pre-skip, so this cannot exceed the final granule.
+            start_frame + u64::from(self.info.pre_skip)
+        } else {
+            start_frame
+        };
+        let target = i64::try_from(media_start).map_err(|_| {
             PlayerError::new(
                 ErrorCode::PresentationRangeInvalid,
                 "Compressed decode start exceeds the signed timeline",
@@ -363,7 +397,7 @@ impl CompressedTrackDecoder {
                     "Compressed decode window overflowed",
                 )
             })?;
-        let seeking = self.next_frame != Some(start_frame);
+        let seeking = self.next_frame != Some(media_start);
         self.next_frame = None;
         let mut diagnostics = CompressedDecodeDiagnostics {
             required_seek_frame: target,
@@ -373,6 +407,7 @@ impl CompressedTrackDecoder {
         if seeking {
             let seek_target = match self.info.codec {
                 CompressedCodec::AacLc => target.saturating_sub(AAC_SEEK_PREROLL_FRAMES).max(0),
+                CompressedCodec::Opus => target.saturating_sub(OPUS_SEEK_PREROLL_FRAMES).max(0),
                 _ => target,
             };
             if let Some(guard) = &self.seek_guard {
@@ -587,6 +622,7 @@ impl CompressedTrackDecoder {
             diagnostics.packets_decoded = diagnostics.packets_decoded.saturating_add(1);
             let frames = u64::try_from(decoded.frames()).unwrap();
             if frames > MAX_DECODED_PACKET_FRAMES
+                || self.info.codec == CompressedCodec::Opus && frames != packet.block_dur().get()
                 || matches!(
                     self.info.codec,
                     CompressedCodec::AacLc | CompressedCodec::Alac

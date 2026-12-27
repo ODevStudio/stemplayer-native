@@ -21,7 +21,7 @@ The preview has no verified publisher signature. Windows may display a reputatio
 - **Local audio:** play WAV, FLAC, MP3, Ogg Vorbis, AAC, and ALAC in supported containers.
 - **Stem sources:** open Studio WAV bundles and supported stem MP4/M4A files.
 - **HLS playback:** open explicit `stem-hls-v1` streams alongside your local collection.
-- **Playlists and settings:** keep your listening queue and preferences between sessions.
+- **Playlists and settings:** keep your playlist, selected track, and preferences between sessions.
 
 The player runs natively in Rust with a Slint interface. There is no browser, WebView, FFmpeg, or converter runtime. Local playback works offline; networking is used for HLS sources you explicitly open. There is no telemetry or automatic updater.
 
@@ -30,6 +30,8 @@ The player runs natively in Rust with a Slint interface. There is no browser, We
 Open a local audio file, a Studio WAV bundle, a stem MP4/M4A source, or a `stem-hls-v1` URL. Use the transport controls to play, pause, stop, and seek. For stem sources, use the four gain and mute controls to change the mix. The master reference is separate and does not follow individual stem gains.
 
 Keep a Studio WAV bundle's manifest and tracks together. The player does not separate ordinary recordings into stems, and its HLS support is not a general streaming-site or DRM client. See the [format documentation](docs/README.md) for accepted source profiles.
+
+**New in source builds, not the preview downloads:** [AIFF, Ogg Opus and local M3U/M3U8 playlists](docs/formats/local-audio.md). Right-click a track or use Shift+F10 to play it next, queue it, show its folder, copy paths, remove it from the list, or inspect its properties. The playback queue lasts for the session. Ctrl+F finds tracks without interrupting playback; Ctrl+S saves the playlist to a new file.
 
 ## Settings and Removal
 

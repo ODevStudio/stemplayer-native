@@ -13,6 +13,11 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 
 static NON_MP4_PROBE: LazyLock<Probe> = LazyLock::new(non_mp4_probe);
+static AIFF_PROBE: LazyLock<Probe> = LazyLock::new(|| {
+    let mut probe = Probe::default();
+    probe.register_format::<symphonia::default::formats::AiffReader<'_>>();
+    probe
+});
 
 pub(crate) struct FileAccess {
     file: File,
@@ -193,14 +198,22 @@ where
     if identity.len() >= 8 {
         reader.read_exact_at(0, &mut header, &cancelled)?;
     }
-    let structure = match inspect_mp4_structure(reader, &cancelled) {
-        Ok(structure) => Some(structure),
-        Err(error)
-            if require_mp4 || error.code == ErrorCode::BundleAborted || &header[4..] == b"ftyp" =>
-        {
-            return Err(error);
+    let aiff = !require_mp4 && &header[..4] == b"FORM";
+    let structure = if aiff {
+        crate::aiff::check_layout(&mut reader, &header, &cancelled)?;
+        None
+    } else {
+        match inspect_mp4_structure(reader, &cancelled) {
+            Ok(structure) => Some(structure),
+            Err(error)
+                if require_mp4
+                    || error.code == ErrorCode::BundleAborted
+                    || &header[4..] == b"ftyp" =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
         }
-        Err(_) => None,
     };
     let (file, reopened_identity) = FileIdentity::open(path)?;
     if reopened_identity != identity {
@@ -221,7 +234,9 @@ where
     if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
         hint.with_extension(extension);
     }
-    let probe = if structure.is_some() {
+    let probe = if aiff {
+        &AIFF_PROBE
+    } else if structure.is_some() {
         symphonia::default::get_probe()
     } else {
         &NON_MP4_PROBE
